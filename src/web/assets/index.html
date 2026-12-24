@@ -1,0 +1,783 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <title>crdl: Crunchyroll Downloader</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- The app fills the window exactly. The page itself never scrolls, only panes do. -->
+  <div class="app">
+    <nav class="rail" aria-label="Main navigation">
+      <div class="brand">
+        <svg viewBox="0 0 28 28" width="34" height="34" fill="none" aria-hidden="true">
+          <rect width="28" height="28" rx="8" fill="#ff8b3d"/>
+          <path d="M14 6.5v10.2m0 0l-4.2-4.2M14 16.7l4.2-4.2M7.5 20.5h13" stroke="#1c0e04" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span class="brand-name">crdl</span>
+      </div>
+
+      <button type="button" class="nav-tab active" data-tab="discover">
+        <svg class="icon" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="9" cy="9" r="5.5" stroke="currentColor" stroke-width="1.8"/><path d="M13.2 13.2L17 17" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        <span class="nav-label">Discover</span>
+        
+      </button>
+      <button type="button" class="nav-tab" data-tab="queue">
+        <svg class="icon" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M3.5 5.5h13M3.5 10h13M3.5 14.5h8.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M15 12.5v4.5m0 0l-2-2m2 2l2-2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span class="nav-label">Queue</span>
+        <span class="nav-badge hidden" id="badge-queue">0</span>
+      </button>
+      <button type="button" class="nav-tab" data-tab="archive">
+        <svg class="icon" viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="3" y="4" width="14" height="3.5" rx="1" stroke="currentColor" stroke-width="1.7"/><path d="M4.5 7.5v8a1.5 1.5 0 001.5 1.5h8a1.5 1.5 0 001.5-1.5v-8M8 11h4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+        <span class="nav-label">Library</span>
+        <span class="nav-badge muted hidden" id="badge-archive">0</span>
+      </button>
+      <button type="button" class="nav-tab" data-tab="settings">
+        <svg class="icon" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="2.7" stroke="currentColor" stroke-width="1.7"/><path d="M10 3v1.8m0 10.4V17m7-7h-1.8M4.8 10H3m11.95-4.95l-1.27 1.27M6.32 13.68l-1.27 1.27m9.9 0l-1.27-1.27M6.32 6.32L5.05 5.05" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+        <span class="nav-label">Settings</span>
+        <span class="nav-dot hidden" id="badge-settings" title="Setup incomplete"></span>
+      </button>
+      <button type="button" class="nav-tab" data-tab="logs">
+        <svg class="icon" viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="3" y="3.5" width="14" height="13" rx="2" stroke="currentColor" stroke-width="1.7"/><path d="M6.5 8l2.5 2-2.5 2M10.5 12h3" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span class="nav-label">Logs</span>
+        <span class="nav-badge muted hidden" id="badge-logs">0</span>
+      </button>
+
+      <div class="rail-status">
+        <button type="button" class="speed-pill hidden" id="header-speed-pill" title="Download speed. Click to open the queue.">
+          <span id="header-speed-text">0 B/s</span>
+        </button>
+        <div class="sse-pill" id="sse-status" title="Connection to the crdl server">
+          <span class="sse-dot connecting" id="sse-dot"></span>
+          <span id="sse-label">Connecting</span>
+        </div>
+        <span class="brand-version" id="app-version">v0.1.0</span>
+      </div>
+    </nav>
+
+    <div class="stage">
+      <div class="setup-banner hidden" id="setup-banner" role="alert">
+        <span><strong>Setup required.</strong> Missing: <span id="setup-banner-items"></span></span>
+        <button type="button" class="btn btn-sm btn-warning" id="btn-goto-setup">Open settings</button>
+      </div>
+
+      <main class="main-content">
+        <!-- ==================== DISCOVER ==================== -->
+        <section class="tab-panel active" id="tab-discover" aria-label="Discover and download">
+          <div class="discover-pane">
+            <form id="discover-form" class="search-form" autocomplete="off">
+              <div class="search-input-wrap">
+                <svg class="search-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="9" cy="9" r="5.5" stroke="currentColor" stroke-width="1.8"/><path d="M13.2 13.2L17 17" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+                <input type="text" id="discover-input" class="search-input" placeholder="Search a title or paste a Crunchyroll URL" aria-label="Search Crunchyroll or paste URL">
+                <button type="button" class="input-clear-btn hidden" id="discover-clear" title="Clear input" aria-label="Clear input">&times;</button>
+                <kbd class="kbd-hint" title="Press / to focus">/</kbd>
+              </div>
+              <button type="submit" class="btn btn-secondary" id="discover-submit">Search</button>
+              <button type="button" class="btn btn-ghost" id="btn-open-batch">Batch URLs</button>
+            </form>
+
+            <div id="discover-status" class="inline-status hidden" role="status"></div>
+
+            <div class="discover-main">
+              <div class="empty-state" id="discover-empty">
+                <h2>What do you want to download?</h2>
+                <p>Search for a title or paste a series or episode URL above. If you have a whole list of links, use Batch URLs.</p>
+              </div>
+
+              <div id="search-results-section" class="scroll-pane hidden">
+                <p class="results-meta" id="search-results-meta"></p>
+                <div class="poster-grid" id="search-results-grid"></div>
+              </div>
+
+              <div id="browse-section" class="browse hidden">
+                <header class="browse-head">
+                  <div class="browse-head-top">
+                    <button type="button" class="btn btn-ghost btn-sm hidden" id="browse-back-search">&larr; Results</button>
+                    <h2 class="browse-series-title" id="browse-series-title"></h2>
+                    <span class="pill pill-neutral" id="browse-locale-badge" title="Metadata language"></span>
+                    <div class="browse-head-actions">
+                      <a id="browse-source-link" class="btn btn-ghost btn-sm" href="#" target="_blank" rel="noopener noreferrer">Open on Crunchyroll</a>
+                      <button type="button" class="btn btn-ghost btn-sm" id="browse-refresh">Refresh</button>
+                    </div>
+                  </div>
+                  <div class="selection-toolbar">
+                    <div class="btn-group" role="group" aria-label="Quick selection">
+                      <button type="button" class="btn btn-secondary btn-sm" id="btn-sel-all">All</button>
+                      <button type="button" class="btn btn-secondary btn-sm" id="btn-sel-none">None</button>
+                      <button type="button" class="btn btn-secondary btn-sm" id="btn-sel-unarchived">Not downloaded</button>
+                    </div>
+                    <div class="range-group">
+                      <input type="text" id="range-input" class="input input-sm" placeholder="1-12, 7.5" aria-label="Episode range">
+                      <button type="button" class="btn btn-secondary btn-sm" id="btn-apply-range">Select range</button>
+                    </div>
+                    <input type="search" id="episode-filter-input" class="input input-sm" placeholder="Filter episodes" aria-label="Filter episodes">
+                    <span class="selected-count" id="selected-count-pill" aria-live="polite">0 selected</span>
+                  </div>
+                </header>
+                <div id="seasons-container" class="seasons-list"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Download options: full height, with preview and download button pinned at the bottom -->
+          <aside class="inspector" id="download-options-panel" aria-label="Download options">
+            <div class="inspector-head">
+              <h2>Download options</h2>
+              <button type="button" class="btn btn-secondary inspector-toggle" id="btn-toggle-options" aria-expanded="false" aria-controls="inspector-body">Options</button>
+            </div>
+            <div class="inspector-tabs" role="tablist" aria-label="Option groups">
+              <button type="button" class="inspector-tab active" role="tab" id="opt-tab-languages" data-opt-tab="languages" aria-controls="opt-panel-languages" aria-selected="true">Languages</button>
+              <button type="button" class="inspector-tab" role="tab" id="opt-tab-quality" data-opt-tab="quality" aria-controls="opt-panel-quality" aria-selected="false" tabindex="-1">Quality</button>
+              <button type="button" class="inspector-tab" role="tab" id="opt-tab-files" data-opt-tab="files" aria-controls="opt-panel-files" aria-selected="false" tabindex="-1">Files</button>
+            </div>
+
+            <div class="inspector-body" id="inspector-body">
+              <div class="opt-panel active" role="tabpanel" id="opt-panel-languages" aria-labelledby="opt-tab-languages">
+                <div class="opt-group">
+                  <div class="opt-group-head">
+                    <h3>Audio</h3>
+                    <input type="text" class="input lang-add" id="opt-audio-custom" placeholder="Add code + Enter" title="Comma-separated codes, e.g. ja-JP, de-DE" aria-label="Add audio language codes">
+                    <button type="button" class="chip-toggle" id="opt-audio-all">All</button>
+                  </div>
+                  <div class="lang-chips" id="opt-audio-chips"></div>
+                </div>
+                <div class="opt-group">
+                  <div class="opt-group-head">
+                    <h3>Subtitles</h3>
+                    <input type="text" class="input lang-add" id="opt-subs-custom" placeholder="Add code + Enter" title="Comma-separated codes, e.g. ja-JP, de-DE" aria-label="Add subtitle language codes">
+                    <button type="button" class="chip-toggle" id="opt-subs-all">All</button>
+                  </div>
+                  <div class="lang-chips" id="opt-subs-chips"></div>
+                </div>
+                <div class="opt-group">
+                  <div class="opt-group-head">
+                    <h3>Closed captions</h3>
+                    <input type="text" class="input lang-add" id="opt-cc-custom" placeholder="Add code + Enter" title="Comma-separated codes, e.g. ja-JP, de-DE" aria-label="Add closed caption language codes">
+                    <button type="button" class="chip-toggle" id="opt-cc-all">All</button>
+                  </div>
+                  <div class="lang-chips" id="opt-cc-chips"></div>
+                </div>
+                <div class="opt-note">
+                  <span>&#9733; sets the default track.</span>
+                  <button type="button" class="btn btn-ghost btn-sm" id="btn-save-langs-default" title="Save the selected audio, subtitle, CC and default languages to your config">Save as default</button>
+                </div>
+              </div>
+
+              <div class="opt-panel" role="tabpanel" id="opt-panel-quality" aria-labelledby="opt-tab-quality">
+                <div class="opt-grid-2">
+                <label class="field">
+                  <span class="field-label">Video Quality</span>
+                  <select class="select" id="opt-video-quality">
+                    <option value="best">best</option>
+                    <option value="1080p">1080p</option>
+                    <option value="720p">720p</option>
+                    <option value="480p">480p</option>
+                    <option value="360p">360p</option>
+                    <option value="worst">worst</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span class="field-label">Video Codec</span>
+                  <select class="select" id="opt-video-codec">
+                    <option value="auto">auto</option>
+                    <option value="avc">avc (H.264)</option>
+                    <option value="hevc">hevc (H.265)</option>
+                    <option value="av1">av1</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span class="field-label">Audio Quality</span>
+                  <select class="select" id="opt-audio-quality">
+                    <option value="best">best</option>
+                    <option value="192k">192k</option>
+                    <option value="128k">128k</option>
+                    <option value="96k">96k</option>
+                    <option value="worst">worst</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span class="field-label">Track Names</span>
+                  <select class="select" id="opt-track-name-lang">
+                    <option value="english">english</option>
+                    <option value="german">german</option>
+                    <option value="native">native</option>
+                  </select>
+                </label>
+                </div>
+                <label class="field">
+                  <span class="field-label">Metadata language</span>
+                  <input type="text" class="input" id="opt-metadata-lang" list="locale-suggestions" placeholder="Automatic">
+                  <span class="field-help">Changing this reloads the episode titles.</span>
+                </label>
+                <div class="switch-list">
+                  <label class="switch-row"><input type="checkbox" id="opt-embed-chapters"><span>Embed chapters</span></label>
+                  <label class="switch-row"><input type="checkbox" id="opt-embed-cover"><span>Embed cover art</span></label>
+                  <label class="switch-row"><input type="checkbox" id="opt-auto-fonts"><span>Bundle subtitle fonts</span></label>
+                </div>
+              </div>
+
+              <div class="opt-panel" role="tabpanel" id="opt-panel-files" aria-labelledby="opt-tab-files">
+                <label class="field">
+                  <span class="field-label">Output directory</span>
+                  <input type="text" class="input mono" id="opt-output-dir" placeholder=".">
+                </label>
+                <label class="field">
+                  <span class="field-label">Output template</span>
+                  <textarea class="textarea mono" id="opt-output-template" rows="3" spellcheck="false" placeholder="default / jellyfin / plex / custom"></textarea>
+                </label>
+                <label class="field">
+                  <span class="field-label">Filename characters</span>
+                  <select class="select" id="opt-filename-chars">
+                    <option value="native">native</option>
+                    <option value="windows">windows</option>
+                  </select>
+                </label>
+                <div class="switch-list">
+                  <label class="switch-row"><input type="checkbox" id="opt-clean-season"><span>Clean season titles</span></label>
+                  <label class="switch-row"><input type="checkbox" id="opt-overwrite"><span>Overwrite existing files</span></label>
+                  <label class="switch-row"><input type="checkbox" id="opt-no-resume"><span>Start fresh, don't resume</span></label>
+                  <label class="switch-row"><input type="checkbox" id="opt-debug-manifest"><span>Save debug manifest</span></label>
+                </div>
+              </div>
+            </div>
+
+            <div class="inspector-foot">
+              <div class="preview-box">
+                <div class="options-summary" id="options-summary"></div>
+                <div class="preview-box-label" id="discover-preview-label">Preview</div>
+                <div class="preview-path mono" id="discover-preview-path">Select an episode to preview its path.</div>
+              </div>
+              <button type="button" class="btn btn-primary btn-lg" id="btn-enqueue-selected" disabled>Select episodes to download</button>
+              <button type="button" class="btn btn-warning-outline hidden" id="btn-enqueue-overwrite">Download selected (overwrite archived)</button>
+            </div>
+          </aside>
+        </section>
+
+        <!-- ==================== QUEUE ==================== -->
+        <section class="tab-panel page" id="tab-queue" aria-label="Download queue">
+          <header class="page-head">
+            <div class="page-head-row">
+              <h1>Queue</h1>
+              <div class="queue-stats">
+                <span><strong id="queue-stat-running">0</strong> running</span>
+                <span><strong id="queue-stat-waiting">0</strong> waiting</span>
+                <span><strong id="queue-stat-done">0</strong> done</span>
+                <span><strong id="queue-stat-failed">0</strong> failed</span>
+                <span class="queue-speed" id="queue-speed-display">0 B/s</span>
+                <span class="pill pill-amber hidden" id="queue-next-start"></span>
+              </div>
+              <div class="page-actions">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-queue-pause">Pause Queue</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-queue-retry-all">Retry failed</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-queue-clear">Clear finished</button>
+              </div>
+            </div>
+            <div class="segmented" role="group" aria-label="Filter queue">
+              <button type="button" class="seg-btn active queue-filter-btn" data-filter="all">All</button>
+              <button type="button" class="seg-btn queue-filter-btn" data-filter="active">Active</button>
+              <button type="button" class="seg-btn queue-filter-btn" data-filter="done">Completed</button>
+              <button type="button" class="seg-btn queue-filter-btn" data-filter="failed">Failed</button>
+            </div>
+          </header>
+          <div class="page-scroll">
+            <div id="queue-list" class="queue-list"></div>
+            <div class="empty-state hidden" id="queue-empty">
+              <h2>Nothing here</h2>
+              <p>Episodes you download from Discover show up in this list.</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== LIBRARY ==================== -->
+        <section class="tab-panel page" id="tab-archive" aria-label="Library">
+          <header class="page-head">
+            <div class="page-head-row">
+              <h1>Library</h1>
+              <p class="page-sub"><strong id="archive-count">0</strong> episodes, <strong id="archive-missing-count">0</strong> missing on disk, in <code id="archive-output-dir">.</code></p>
+              <div class="page-actions">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-toggle-import" aria-expanded="false" aria-controls="import-panel">Import MKVs</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-archive-prune">Prune missing</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-archive-refresh">Refresh</button>
+              </div>
+            </div>
+            <div class="page-head-row">
+              <input type="search" id="archive-filter-input" class="input input-sm" placeholder="Filter by path, episode ID or language" aria-label="Filter library">
+              <div class="segmented" role="group" aria-label="Filter by disk status">
+                <button type="button" class="seg-btn active archive-status-btn" data-status="all">All</button>
+                <button type="button" class="seg-btn archive-status-btn" data-status="exists">On disk</button>
+                <button type="button" class="seg-btn archive-status-btn" data-status="missing">Missing</button>
+              </div>
+            </div>
+          </header>
+          <div class="page-scroll">
+            <div class="import-panel hidden" id="import-panel">
+            <form id="import-form" class="import-form">
+              <div class="import-form-head">
+                <div>
+                  <h3>Parallel MKV Import</h3>
+                  <p class="muted-text text-sm">Scan existing <code>.mkv</code> files and register their embedded Crunchyroll IDs &amp; tracks into the archive.</p>
+                </div>
+              </div>
+              <div class="import-grid">
+                <label class="field">
+                  <span class="field-label">Scan Directory <span class="muted-text">(optional, defaults to output dir)</span></span>
+                  <input type="text" class="input input-sm mono" id="import-dir" placeholder="/path/to/scan">
+                </label>
+                <label class="field">
+                  <span class="field-label">Archive Output Dir (<code>--output-dir</code>)</span>
+                  <input type="text" class="input input-sm mono" id="import-output-dir" placeholder="Default config output dir">
+                </label>
+                <label class="switch-row import-force-wrap">
+                  <input type="checkbox" id="import-force">
+                  <span>Force overwrite existing archive entries (<code>--force</code>)</span>
+                </label>
+                <div class="import-submit-wrap">
+                  <button type="submit" class="btn btn-primary btn-sm" id="btn-run-import">Run Import</button>
+                </div>
+              </div>
+              <div id="import-result" class="import-result hidden"></div>
+            </form>
+            </div>
+            <div id="archive-list" class="archive-list"></div>
+            <div class="empty-state hidden" id="archive-empty">
+              <h2>No episodes found</h2>
+              <p>Finished downloads and imported MKV files appear here.</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== SETTINGS ==================== -->
+        <section class="tab-panel page" id="tab-settings" aria-label="Settings">
+          <header class="page-head">
+            <div class="page-head-row">
+              <h1>Settings</h1>
+              <p class="page-sub"><code id="settings-config-path">config.toml</code></p>
+              <div class="page-actions">
+                <span class="pill pill-green" id="settings-dirty-pill">Saved</span>
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-settings-reload">Reload</button>
+                <button type="submit" form="settings-form" class="btn btn-primary btn-sm" id="btn-settings-save">Save settings</button>
+              </div>
+            </div>
+          </header>
+          <div class="settings-body">
+            <nav class="settings-nav" aria-label="Settings sections">
+              <button type="button" class="active" data-settings-jump="settings-auth-section">Account and DRM</button>
+              <button type="button" data-settings-jump="settings-languages">Languages</button>
+              <button type="button" data-settings-jump="settings-output">Output and naming</button>
+              <button type="button" data-settings-jump="settings-quality">Quality and fonts</button>
+              <button type="button" data-settings-jump="settings-performance">Performance</button>
+              <button type="button" data-settings-jump="settings-diagnostics">Diagnostics</button>
+            </nav>
+            <div class="settings-scroll" id="settings-scroll">
+              <form id="settings-form" autocomplete="off" novalidate>
+          <!-- Group 1: Auth & DRM -->
+          <div class="settings-group" id="settings-auth-section">
+            <div class="settings-group-head">
+              <h2>Authentication &amp; Widevine DRM</h2>
+              <p class="muted-text text-sm">Credentials and CDM files required to authenticate and decrypt Crunchyroll streams.</p>
+            </div>
+
+            <div class="settings-grid">
+              <div class="field field-full">
+                <div class="field-label-row">
+                  <span class="field-label">Crunchyroll Login Cookie (<code>etp_rt</code>)<span class="info-tip" tabindex="0" data-tip="The etp_rt session cookie from your logged-in crunchyroll.com browser session (DevTools -> Application/Storage -> Cookies). Required to authenticate API requests; stored locally with 0600 permissions.">i</span></span>
+                  <span class="pill" id="cfg-etp-rt-status">Not set</span>
+                </div>
+                <div class="input-action-row">
+                  <input type="password" class="input mono" id="cfg-etp-rt" placeholder="Paste new etp_rt cookie value to update (leave blank to keep current)">
+                  <button type="button" class="btn btn-danger-outline btn-sm" id="btn-clear-etp-rt">Clear Cookie</button>
+                </div>
+                <span class="field-help">Stored securely in your local config. Leave blank unless setting a new cookie.</span>
+              </div>
+
+              <label class="field">
+                <span class="field-label">Device ID<span class="info-tip" tabindex="0" data-tip="Persistent UUID identifying this crdl installation to Crunchyroll's token endpoint so every launch reuses the same device instead of creating new sessions. Auto-generated if left blank.">i</span></span>
+                <input type="text" class="input mono" id="cfg-device-id" placeholder="UUID (auto-generated if blank)">
+              </label>
+
+              <label class="field">
+                <span class="field-label">API Base URL<span class="info-tip" tabindex="0" data-tip="Base URL for Crunchyroll API calls. Keep https://www.crunchyroll.com unless routing through a proxy or local test server.">i</span></span>
+                <input type="url" class="input mono" id="cfg-api-base-url" placeholder="https://www.crunchyroll.com">
+              </label>
+
+              <div class="field field-full">
+                <span class="field-label">Widevine Device File (<code>.wvd</code>)<span class="info-tip" tabindex="0" data-tip="Path to your own Widevine L3 .wvd (v1/v2) device file used to request content keys and decrypt streams natively in Rust. You can either enter a local path or upload the file directly.">i</span></span>
+                <div class="input-action-row">
+                  <input type="text" class="input mono" id="cfg-wvd" placeholder="/path/to/device.wvd">
+                  <label class="btn btn-secondary btn-sm file-btn">
+                    Upload .wvd
+                    <input type="file" id="file-wvd" accept=".wvd,*/*" hidden>
+                  </label>
+                </div>
+              </div>
+
+              <div class="field">
+                <span class="field-label">Client ID (<code>client_id.bin</code>)<span class="info-tip" tabindex="0" data-tip="Alternative to a .wvd file: raw Widevine ClientIdentification protobuf file. Only used when the .wvd field above is empty, together with private_key.pem.">i</span></span>
+                <div class="input-action-row">
+                  <input type="text" class="input mono" id="cfg-client-id" placeholder="/path/to/client_id.bin">
+                  <label class="btn btn-secondary btn-sm file-btn">
+                    Upload
+                    <input type="file" id="file-client-id" accept=".bin,*/*" hidden>
+                  </label>
+                </div>
+              </div>
+
+              <div class="field">
+                <span class="field-label">Private Key (<code>private_key.pem</code>)<span class="info-tip" tabindex="0" data-tip="Alternative to a .wvd file: RSA private key (PEM or DER, PKCS#1/PKCS#8) matching client_id.bin. Only used when the .wvd field above is empty.">i</span></span>
+                <div class="input-action-row">
+                  <input type="text" class="input mono" id="cfg-private-key" placeholder="/path/to/private_key.pem">
+                  <label class="btn btn-secondary btn-sm file-btn">
+                    Upload
+                    <input type="file" id="file-private-key" accept=".pem,.key,*/*" hidden>
+                  </label>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Group 2: Languages & Metadata -->
+          <div class="settings-group" id="settings-languages">
+            <div class="settings-group-head">
+              <h2>Languages &amp; Metadata</h2>
+              <p class="muted-text text-sm">Comma-separated BCP-47 locale codes (e.g. <code>ja-JP,de-DE</code>) or <code>all</code>.</p>
+            </div>
+            <div class="settings-grid settings-grid-3">
+              <label class="field">
+                <span class="field-label">Audio Languages<span class="info-tip" tabindex="0" data-tip="Which audio dubs to download. Comma-separated locales (e.g. ja-JP,de-DE) or ALL to download every available dub sequentially.">i</span></span>
+                <input type="text" class="input mono" id="cfg-audio-lang" placeholder="ja-JP">
+              </label>
+              <label class="field">
+                <span class="field-label">Subtitle Languages<span class="info-tip" tabindex="0" data-tip="Which regular subtitle tracks to download (comma-separated locales or ALL; leave empty for none). When a dub provides separate Signs & Songs subtitles, both full and [Signs & Songs] tracks are kept.">i</span></span>
+                <input type="text" class="input mono" id="cfg-subs-lang" placeholder="de-DE">
+              </label>
+              <label class="field">
+                <span class="field-label">Closed Captions (CC)<span class="info-tip" tabindex="0" data-tip="Closed captions for the hard of hearing (comma-separated locales or ALL; leave empty for none). CC tracks are never marked as default or forced.">i</span></span>
+                <input type="text" class="input mono" id="cfg-cc-lang" placeholder="none">
+              </label>
+
+              <label class="field">
+                <span class="field-label">Main Language (Audio + Subs)<span class="info-tip" tabindex="0" data-tip="Sets your primary language for BOTH audio and subtitles at once (overrides Main Audio and Main Subtitle). Sorted first; if the matching dub exists, full subs stay off by default and matching [Signs & Songs] is marked default+forced. Does NOT override Metadata Language or Track Name Language.">i</span></span>
+                <input type="text" class="input mono" id="cfg-main-language" list="locale-suggestions" placeholder="e.g. de-DE (optional)">
+              </label>
+              <label class="field">
+                <span class="field-label">Main Audio Language<span class="info-tip" tabindex="0" data-tip="Primary audio track only (marked default and sorted first). Ignored if Main Language is set; leave Main Language empty to set Audio and Subtitles separately (e.g. ja-JP audio + de-DE subs).">i</span></span>
+                <input type="text" class="input mono" id="cfg-main-audio-lang" list="locale-suggestions" placeholder="Default audio flag">
+              </label>
+              <label class="field">
+                <span class="field-label">Main Subtitle Language<span class="info-tip" tabindex="0" data-tip="Primary subtitle track only (sorted first; marked default when default audio is in a different language). Ignored if Main Language is set.">i</span></span>
+                <input type="text" class="input mono" id="cfg-main-subs-lang" list="locale-suggestions" placeholder="Default subs flag">
+              </label>
+
+              <label class="field">
+                <span class="field-label">Track Name Language<span class="info-tip" tabindex="0" data-tip="Controls how audio and subtitle track titles are written inside the MKV: english = 'German (de-DE)', german = 'Deutsch (de-DE)', native = 'Deutsch (de-DE)' / '日本語 (ja-JP)'. Does not change which tracks are downloaded.">i</span></span>
+                <select class="select" id="cfg-track-name-lang">
+                  <option value="english">english</option>
+                  <option value="german">german</option>
+                  <option value="native">native</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="field-label">Metadata Language<span class="info-tip" tabindex="0" data-tip="Language used to fetch series, season and episode titles/descriptions from Crunchyroll (used for filenames and MKV tags, e.g. en-US or de-DE). Always takes precedence over Main Language. Leave empty for automatic selection.">i</span></span>
+                <input type="text" class="input mono" id="cfg-metadata-lang" list="locale-suggestions" placeholder="Empty = automatic (e.g. en-US)">
+              </label>
+              <label class="field">
+                <span class="field-label">Effective Request Locale <span class="muted-text">(auto)</span><span class="info-tip" tabindex="0" data-tip="Read-only preview showing the actual locale sent to Crunchyroll for titles. Priority: 1) Metadata Language, 2) first explicit Subtitle Language, 3) Main Language / Main Subtitle Language, 4) fallback en-US.">i</span></span>
+                <input type="text" class="input mono" id="cfg-request-locale" readonly>
+              </label>
+            </div>
+          </div>
+
+          <!-- Group 3: Output & Naming -->
+          <div class="settings-group" id="settings-output">
+            <div class="settings-group-head">
+              <h2>Output &amp; Naming</h2>
+              <p class="muted-text text-sm">Configure target directory, naming preset or custom template, and cross-platform filename sanitization.</p>
+            </div>
+            <div class="settings-grid">
+              <label class="field field-full">
+                <span class="field-label">Output Directory<span class="info-tip" tabindex="0" data-tip="Base folder where downloaded MKVs, the archive (.crdl-rs-archive.json) and temporary resume folders (.crdl-rs-work) are stored. Supports ~ for your home directory.">i</span></span>
+                <input type="text" class="input mono" id="cfg-output-dir" placeholder=".">
+              </label>
+
+              <div class="field field-full">
+                <div class="field-label-row">
+                  <span class="field-label">Output Template<span class="info-tip" tabindex="0" data-tip="Folder and filename pattern for each episode relative to Output Directory. Accepts presets (default, jellyfin, plex) or placeholders like {series}, {season:02}, {episode:02}, {title}.">i</span></span>
+                  <div class="preset-row">
+                    <span class="muted-text text-xs">Presets:</span>
+                    <button type="button" class="btn btn-ghost btn-xs preset-btn" data-preset="default">Default (Jellyfin / Plex)</button>
+                    <button type="button" class="btn btn-ghost btn-xs preset-btn" data-preset="short">Short</button>
+                  </div>
+                </div>
+                <input type="text" class="input mono" id="cfg-output-template" placeholder="{series}/Season {season:02}/{series} - S{season:02}E{episode:02} - {title}.mkv">
+                <div class="tpl-vars">
+                  <span class="muted-text text-xs">Insert:</span>
+                  <button type="button" class="tpl-var-chip" data-var="{series}">{series}</button>
+                  <button type="button" class="tpl-var-chip" data-var="{season}">{season}</button>
+                  <button type="button" class="tpl-var-chip" data-var="{season:02}">{season:02}</button>
+                  <button type="button" class="tpl-var-chip" data-var="{season_title}">{season_title}</button>
+                  <button type="button" class="tpl-var-chip" data-var="{episode:02}">{episode:02}</button>
+                  <button type="button" class="tpl-var-chip" data-var="{title}">{title}</button>
+                  <button type="button" class="tpl-var-chip" data-var="{quality}">{quality}</button>
+                  <button type="button" class="tpl-var-chip" data-var="{episode_id}">{episode_id}</button>
+                </div>
+              </div>
+
+              <label class="field">
+                <span class="field-label">Filename Characters<span class="info-tip" tabindex="0" data-tip="native keeps characters allowed by your OS (on Linux : and ? stay intact). windows replaces \ : * ? &quot; < > | and trailing dots with _ for safe use on Windows, Samba/NAS shares, and FAT/exFAT drives.">i</span></span>
+                <select class="select" id="cfg-filename-chars">
+                  <option value="native">native (OS default)</option>
+                  <option value="windows">windows (Windows/NAS safe)</option>
+                </select>
+              </label>
+
+              <div class="field field-align-end">
+                <label class="switch-row">
+                  <input type="checkbox" id="cfg-clean-season-titles">
+                  <span>Clean season titles<span class="info-tip" tabindex="0" data-tip="Removes trailing Crunchyroll qualifiers like '(Korean Version)', '(English Dub)', or '(1156-current)' from {season_title}.">i</span></span>
+                </label>
+              </div>
+
+              <div class="field field-full">
+                <div class="preview-box">
+                  <div class="preview-box-label">Live Template Preview (Solo Leveling &middot; S01E01 &middot; 1080p)</div>
+                  <div class="preview-path mono" id="settings-preview-path"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Group 4: Quality, Muxing & Fonts -->
+          <div class="settings-group" id="settings-quality">
+            <div class="settings-group-head">
+              <h2>Quality, Muxing &amp; Fonts</h2>
+              <p class="muted-text text-sm">Stream selection defaults, embedded metadata, ASS subtitle font bundling, and FFmpeg path.</p>
+            </div>
+            <div class="settings-grid settings-grid-3">
+              <label class="field">
+                <span class="field-label">Video Quality<span class="info-tip" tabindex="0" data-tip="Target video resolution (e.g. 1080p, 720p, best, worst). Picks the exact height if available, otherwise the highest available resolution up to your target.">i</span></span>
+                <select class="select" id="cfg-video-quality">
+                  <option value="best">best</option>
+                  <option value="1080p">1080p</option>
+                  <option value="720p">720p</option>
+                  <option value="480p">480p</option>
+                  <option value="360p">360p</option>
+                  <option value="worst">worst</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="field-label">Video Codec<span class="info-tip" tabindex="0" data-tip="Preferred video codec when the manifest offers multiple codecs at the same resolution (auto picks highest bitrate; avc/hevc/av1 prefers that codec with automatic fallback).">i</span></span>
+                <select class="select" id="cfg-video-codec">
+                  <option value="auto">auto</option>
+                  <option value="avc">avc (H.264)</option>
+                  <option value="hevc">hevc (H.265)</option>
+                  <option value="av1">av1</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="field-label">Audio Quality<span class="info-tip" tabindex="0" data-tip="Target audio bitrate (e.g. 192k, 128k, best, worst). Picks the closest stream at or above your target bitrate.">i</span></span>
+                <select class="select" id="cfg-audio-quality">
+                  <option value="best">best</option>
+                  <option value="192k">192k</option>
+                  <option value="128k">128k</option>
+                  <option value="96k">96k</option>
+                  <option value="worst">worst</option>
+                </select>
+              </label>
+
+              <label class="switch-row">
+                <input type="checkbox" id="cfg-embed-chapters">
+                <span>Embed chapters (intro/outro)<span class="info-tip" tabindex="0" data-tip="Fetches Crunchyroll skip-events (Recap, Opening, Ending, Preview) and embeds them as MKV chapters so players like MPV, VLC, Jellyfin and Plex can skip intros.">i</span></span>
+              </label>
+              <label class="switch-row">
+                <input type="checkbox" id="cfg-embed-cover">
+                <span>Embed cover art<span class="info-tip" tabindex="0" data-tip="Downloads the episode thumbnail and attaches it as cover art inside the MKV container.">i</span></span>
+              </label>
+              <label class="switch-row">
+                <input type="checkbox" id="cfg-auto-fonts">
+                <span>Auto-bundle ASS subtitle fonts<span class="info-tip" tabindex="0" data-tip="Scans downloaded .ass subtitles for font names, bundles matching local fonts (all weights/styles), auto-downloads &amp; caches missing fonts from Crunchyroll's font CDN or Google Fonts into ~/.config/crdl-rs/fonts, and falls back to metric-compatible local fonts.">i</span></span>
+              </label>
+
+              <label class="field field-full">
+                <span class="field-label">FFmpeg Binary Path <span class="muted-text">(blank = PATH)</span><span class="info-tip" tabindex="0" data-tip="Optional custom path to the ffmpeg executable (ffprobe is searched next to it or in PATH). Leave blank to use ffmpeg from your system PATH.">i</span></span>
+                <input type="text" class="input mono" id="cfg-ffmpeg" placeholder="ffmpeg">
+              </label>
+
+              <label class="field field-full">
+                <span class="field-label">Font Search Directories <span class="muted-text">(one per line)</span><span class="info-tip" tabindex="0" data-tip="Extra folders searched for fonts when 'Auto-bundle ASS subtitle fonts' is enabled (in addition to standard system font folders and ~/.config/crdl-rs/fonts).">i</span></span>
+                <textarea class="textarea mono" id="cfg-font-dirs" rows="2" placeholder="/usr/share/fonts&#10;/path/to/anime-fonts"></textarea>
+              </label>
+
+              <div class="field field-full">
+                <div class="field-label-row">
+                  <span class="field-label">MKV Attachments (Fonts / Extra Files)<span class="info-tip" tabindex="0" data-tip="Files attached to every muxed MKV (e.g. custom TrueType/OpenType fonts for styled ASS subtitles).">i</span></span>
+                  <label class="btn btn-secondary btn-xs file-btn">
+                    + Upload Font / Attachment
+                    <input type="file" id="file-attachment" accept=".ttf,.otf,.ttc,.woff,.woff2,*/*" hidden>
+                  </label>
+                </div>
+                <div id="cfg-attachments-list" class="attachment-list"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Group 5: Performance & Retries -->
+          <div class="settings-group" id="settings-performance">
+            <div class="settings-group-head">
+              <h2>Performance, Rate Limits &amp; Retries</h2>
+              <p class="muted-text text-sm">Tune parallel segment workers, track concurrency, backoff timing, and resume behavior.</p>
+            </div>
+            <div class="settings-grid settings-grid-3">
+              <label class="field">
+                <span class="field-label">Segment Workers (1–12)<span class="info-tip" tabindex="0" data-tip="Number of DASH media segments downloaded in parallel per track (1–12). Lower this if you hit CDN rate limits (HTTP 429).">i</span></span>
+                <input type="number" class="input mono" id="cfg-workers" min="1" max="12">
+              </label>
+              <label class="field">
+                <span class="field-label">Parallel Episodes (1–4)<span class="info-tip" tabindex="0" data-tip="How many episodes of the queue are downloaded at the same time. Playback sessions are still opened one after another, so this speeds up the downloads but does not avoid Crunchyroll's request limit; with many languages it is reached sooner. Each episode uses its own Parallel Tracks and Segment Workers.">i</span></span>
+                <input type="number" class="input mono" id="cfg-parallel-episodes" min="1" max="4">
+              </label>
+              <label class="field">
+                <span class="field-label">Parallel Tracks (1–8)<span class="info-tip" tabindex="0" data-tip="How many video/audio tracks of an episode are downloaded concurrently AFTER all playback sessions have been closed (1–8). Playback/license requests always remain strictly sequential.">i</span></span>
+                <input type="number" class="input mono" id="cfg-parallel-tracks" min="1" max="8">
+              </label>
+              <label class="field">
+                <span class="field-label">Max Retries<span class="info-tip" tabindex="0" data-tip="Maximum retry attempts after TOO_MANY_ACTIVE_STREAMS, HTTP 429, or segment network errors before an episode fails.">i</span></span>
+                <input type="number" class="input mono" id="cfg-max-retries" min="0" max="50">
+              </label>
+
+              <label class="field">
+                <span class="field-label">Download Delay<span class="info-tip" tabindex="0" data-tip="Minimum pause between episodes (e.g. 0s, 15s, 2m). With several parallel episodes it also separates their starts. Useful for large series runs to avoid rate limits.">i</span></span>
+                <input type="text" class="input mono" id="cfg-download-delay" placeholder="0s">
+                <span class="field-help">Wait between episodes (e.g. <code>0s</code>, <code>5s</code>)</span>
+              </label>
+              <label class="field">
+                <span class="field-label">Cooldown (Rate Limit)<span class="info-tip" tabindex="0" data-tip="Base wait duration when Crunchyroll returns TOO_MANY_ACTIVE_STREAMS or HTTP 429 (e.g. 60s). Doubles exponentially with each retry attempt on the same episode.">i</span></span>
+                <input type="text" class="input mono" id="cfg-cooldown" placeholder="60s">
+                <span class="field-help">Pause duration on HTTP 429 (e.g. <code>60s</code>)</span>
+              </label>
+              <label class="field">
+                <span class="field-label">Segment Retry Base (ms)<span class="info-tip" tabindex="0" data-tip="Initial backoff delay in milliseconds when retrying a failed media segment (minimum 50ms, doubles on each retry).">i</span></span>
+                <input type="number" class="input mono" id="cfg-segment-retry-base-ms" min="50" max="60000">
+              </label>
+
+              <label class="switch-row">
+                <input type="checkbox" id="cfg-resume">
+                <span>Resume &amp; skip existing<span class="info-tip" tabindex="0" data-tip="Continues interrupted downloads from .crdl-rs-work/state.json and skips episodes already present in the archive or output directory. Turn off to always re-download from scratch.">i</span></span>
+              </label>
+              <label class="switch-row">
+                <input type="checkbox" id="cfg-autosave">
+                <span>Auto-save settings<span class="info-tip" tabindex="0" data-tip="Automatically writes settings to config.toml whenever you toggle an option or finish typing. Turn off if you prefer saving only when clicking 'Save Settings'.">i</span></span>
+              </label>
+            </div>
+          </div>
+              </form>
+              <div class="settings-group" id="settings-diagnostics">
+                <div class="settings-group-head">
+                  <h2>Diagnostics</h2>
+                  <p class="muted-text text-sm">Checks FFmpeg, Widevine files, output permissions, the login cookie and the connection to Crunchyroll.</p>
+                </div>
+                <div class="btn-row">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-doctor-online">Run full check</button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="btn-doctor-offline">Offline check only</button>
+                </div>
+                <div id="doctor-summary" class="doctor-summary hidden" role="status"></div>
+                <div id="doctor-checks" class="doctor-checks hidden"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== LOGS ==================== -->
+        <section class="tab-panel page" id="tab-logs" aria-label="Logs">
+          <header class="page-head">
+            <div class="page-head-row">
+              <h1>Logs</h1>
+              <p class="page-sub" id="logs-count">0 entries</p>
+              <div class="page-actions">
+                <label class="switch-row"><input type="checkbox" id="logs-autoscroll" checked><span>Follow</span></label>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-logs-copy">Copy</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-logs-clear">Clear</button>
+              </div>
+            </div>
+            <div class="page-head-row">
+              <input type="search" id="logs-filter-input" class="input input-sm" placeholder="Filter messages" aria-label="Filter logs">
+              <div class="segmented" role="group" aria-label="Filter by log level">
+                <button type="button" class="seg-btn active log-level-btn" data-level="all">All</button>
+                <button type="button" class="seg-btn log-level-btn" data-level="info">Info</button>
+                <button type="button" class="seg-btn log-level-btn" data-level="warn">Warn</button>
+                <button type="button" class="seg-btn log-level-btn" data-level="error">Error</button>
+              </div>
+            </div>
+          </header>
+          <div class="page-scroll logs-viewport mono" id="logs-container" role="log" aria-live="polite" tabindex="0"></div>
+          <div class="empty-state hidden" id="logs-empty"><h2>No log entries</h2><p>Nothing matches the current filter.</p></div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Batch URLs Modal -->
+  <div class="modal-backdrop hidden" id="batch-modal" role="dialog" aria-modal="true" aria-labelledby="batch-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="batch-modal-title">Batch Enqueue URLs</h3>
+        <button type="button" class="modal-close" data-close-modal aria-label="Close modal">&times;</button>
+      </div>
+      <form id="batch-form" class="modal-body">
+        <label class="field">
+          <span class="field-label">Crunchyroll URLs <span class="muted-text">(one per line, lines starting with <code>#</code> are ignored)</span></span>
+          <textarea class="textarea mono" id="batch-urls" rows="6" required placeholder="https://www.crunchyroll.com/series/GDKHZEJ0K/solo-leveling&#10;# Comments are supported&#10;https://www.crunchyroll.com/watch/G..."></textarea>
+        </label>
+
+        <div class="opt-grid-2">
+          <label class="field">
+            <span class="field-label">Season Filter <span class="muted-text">(optional, e.g. 1,2)</span></span>
+            <input type="text" class="input input-sm mono" id="batch-season" placeholder="e.g. 1,2">
+          </label>
+          <label class="field">
+            <span class="field-label">Episode Range <span class="muted-text">(optional, e.g. 1-12,7.5)</span></span>
+            <input type="text" class="input input-sm mono" id="batch-episode" placeholder="e.g. 1-12,7.5">
+          </label>
+        </div>
+
+        <label class="switch-row">
+          <input type="checkbox" id="batch-all-seasons">
+          <span>Include all seasons (<code>--all-seasons</code>)</span>
+        </label>
+
+        <div class="batch-options-summary" id="batch-options-summary"></div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-modal>Cancel</button>
+          <button type="submit" class="btn btn-primary" id="btn-batch-submit">Enqueue URLs</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Locale Datalist -->
+  <datalist id="locale-suggestions">
+    <option value="ja-JP">Japanese</option>
+    <option value="de-DE">German</option>
+    <option value="en-US">English (US)</option>
+    <option value="es-419">Spanish (Latin America)</option>
+    <option value="es-ES">Spanish (Spain)</option>
+    <option value="fr-FR">French</option>
+    <option value="it-IT">Italian</option>
+    <option value="pt-BR">Portuguese (Brazil)</option>
+    <option value="ru-RU">Russian</option>
+    <option value="ar-SA">Arabic</option>
+    <option value="hi-IN">Hindi</option>
+    <option value="zh-CN">Chinese (Simplified)</option>
+    <option value="ko-KR">Korean</option>
+  </datalist>
+
+  <!-- Toast Notification Stack -->
+  <div class="toast-container" id="toast-container" aria-live="polite" aria-atomic="false"></div>
+  <!-- Floating Info Tooltip -->
+  <div id="floating-tooltip" class="floating-tooltip hidden" role="tooltip"></div>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

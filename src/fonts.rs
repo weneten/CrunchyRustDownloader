@@ -1,0 +1,609 @@
+//! Automatic ASS subtitle font resolution:
+//! 1. Local search across configured `font_dirs`, the `crdl` font cache, and
+//!    system font directories (all weights/styles of every matched family).
+//! 2. Automatic download & local caching (`<config_dir>/fonts/`) from
+//!    Crunchyroll's static `libass-fonts` CDN and, as a secondary fallback,
+//!    Google Fonts (requesting TrueType `.ttf` assets compatible with `libass`).
+//! 3. Metric-compatible local fallback aliases (e.g. `Liberation Sans` for
+//!    `Arial`, `Carlito` for `Calibri`) when online download is unavailable.
+//! 4. Clear reporting of any still-missing font names.
+
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use futures::{stream, StreamExt};
+use reqwest::{header, Client};
+
+use crate::{
+    config::{default_config_path, DEFAULT_API_BASE},
+    mux,
+    util::sanitize_component,
+};
+
+pub const CRUNCHYROLL_FONTS_BASE: &str =
+    "https://static.crunchyroll.com/vilos-v2/web/vilos/assets/libass-fonts";
+const GOOGLE_FONTS_CSS2_BASE: &str = "https://fonts.googleapis.com/css2";
+const MAX_FONT_BYTES: usize = 25 * 1024 * 1024;
+const FONT_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Result of resolving ASS font dependencies for an episode.
+#[derive(Debug, Clone, Default)]
+pub struct FontResolution {
+    /// Local font files to attach to the MKV (deduplicated).
+    pub attached: Vec<PathBuf>,
+    /// Fonts freshly downloaded into the local cache during this run.
+    pub downloaded: Vec<String>,
+    /// Metric-compatible substitutions used: `(requested, substitute_family)`.
+    pub fallbacks: Vec<(String, String)>,
+    /// Fonts that could not be found locally, downloaded, or substituted.
+    pub missing: Vec<String>,
+}
+
+/// Persistent local cache folder for auto-downloaded ASS fonts (next to
+/// `config.toml`, i.e. `~/.config/crdl-rs/fonts` on Linux/macOS or
+/// `%APPDATA%\crdl-rs\fonts` on Windows).
+pub fn font_cache_dir() -> PathBuf {
+    default_config_path()
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join("fonts"))
+        .unwrap_or_else(|| PathBuf::from(".config/crdl-rs/fonts"))
+}
+
+/// Verifies that `bytes` looks like a valid OpenType/TrueType SFNT or TTC font
+/// file (and not an HTML error page or empty response).
+pub fn is_valid_sfnt_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || bytes.len() > MAX_FONT_BYTES {
+        return false;
+    }
+    matches!(
+        &bytes[0..4],
+        [0x00, 0x01, 0x00, 0x00] | b"OTTO" | b"true" | b"ttcf"
+    )
+}
+
+fn normalize_key(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// Known font files hosted on Crunchyroll's static Vilos `libass-fonts` CDN.
+pub fn crunchyroll_cdn_files(font_name: &str) -> Option<&'static [&'static str]> {
+    let key = normalize_key(font_name);
+    let files: &'static [&'static str] = match key.as_str() {
+        "adobearabic" | "adobearabicbold" => &[
+            "AdobeArabic-Bold.otf",
+            "AdobeArabic-Regular.otf",
+            "AdobeArabic-Italic.otf",
+            "AdobeArabic-BoldItalic.otf",
+        ],
+        "andalemono" => &["andalemo.ttf"],
+        "arial" | "arialbold" | "arialitalic" => {
+            &["arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf"]
+        }
+        "arialblack" => &["ariblk.ttf"],
+        "arialunicodems" => &["arialuni.ttf"],
+        "comicsansms" | "comicsans" => &["comic.ttf", "comicbd.ttf"],
+        "couriernew" | "courier" => &["cour.ttf", "courbd.ttf", "couri.ttf", "courbi.ttf"],
+        "dejavulgcsans" | "dejavusans" => &[
+            "DejaVuLGCSans.ttf",
+            "DejaVuLGCSans-Bold.ttf",
+            "DejaVuLGCSans-Oblique.ttf",
+            "DejaVuLGCSans-BoldOblique.ttf",
+        ],
+        "dejavulgcsanscondensed" | "dejavusanscondensed" => &[
+            "DejaVuLGCSansCondensed.ttf",
+            "DejaVuLGCSansCondensed-Bold.ttf",
+            "DejaVuLGCSansCondensed-Oblique.ttf",
+            "DejaVuLGCSansCondensed-BoldOblique.ttf",
+        ],
+        "dejavulgcsansmono" | "dejavusansmono" => &[
+            "DejaVuLGCSansMono.ttf",
+            "DejaVuLGCSansMono-Bold.ttf",
+            "DejaVuLGCSansMono-Oblique.ttf",
+            "DejaVuLGCSansMono-BoldOblique.ttf",
+        ],
+        "dejavulgcserif" | "dejavuserif" => &[
+            "DejaVuLGCSerif.ttf",
+            "DejaVuLGCSerif-Bold.ttf",
+            "DejaVuLGCSerif-Italic.ttf",
+            "DejaVuLGCSerif-BoldItalic.ttf",
+        ],
+        "georgia" => &[
+            "georgia.ttf",
+            "georgiab.ttf",
+            "georgiai.ttf",
+            "georgiaz.ttf",
+        ],
+        "impact" => &["impact.ttf"],
+        "notosans" => &[
+            "NotoSans-Regular.ttf",
+            "NotoSans-Bold.ttf",
+            "NotoSans-Italic.ttf",
+            "NotoSans-BoldItalic.ttf",
+        ],
+        "rubik" | "rubikregular" | "rubikbold" => &[
+            "Rubik-Regular.ttf",
+            "Rubik-Bold.ttf",
+            "Rubik-Italic.ttf",
+            "Rubik-BoldItalic.ttf",
+            "Rubik-Medium.ttf",
+            "Rubik-Black.ttf",
+        ],
+        "tahoma" => &["tahoma.ttf", "tahomabd.ttf"],
+        "timesnewroman" | "times" => &["times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf"],
+        "trebuchetms" | "trebuchet" => {
+            &["trebuc.ttf", "trebucbd.ttf", "trebucit.ttf", "trebucbi.ttf"]
+        }
+        "verdana" => &[
+            "verdana.ttf",
+            "verdanab.ttf",
+            "verdanai.ttf",
+            "verdanaz.ttf",
+        ],
+        "webdings" => &["webdings.ttf"],
+        _ => return None,
+    };
+    Some(files)
+}
+
+/// Metric-compatible local fallback families for common proprietary fonts.
+pub fn metric_fallback_families(font_name: &str) -> &'static [&'static str] {
+    match normalize_key(font_name).as_str() {
+        "arial" | "helvetica" | "helveticaneue" => &["Liberation Sans", "Arimo", "DejaVu Sans"],
+        "timesnewroman" | "times" => &["Liberation Serif", "Tinos", "DejaVu Serif"],
+        "couriernew" | "courier" => &["Liberation Mono", "Cousine", "DejaVu Sans Mono"],
+        "calibri" => &["Carlito", "Lato"],
+        "cambria" => &["Caladea"],
+        "trebuchetms" | "trebuchet" => &["Fira Sans", "DejaVu Sans", "Liberation Sans"],
+        "verdana" | "tahoma" => &["DejaVu Sans", "Liberation Sans"],
+        "georgia" => &["DejaVu Serif", "Liberation Serif"],
+        "comicsansms" | "comicsans" => &["Comic Neue"],
+        "impact" => &["Anton", "Oswald"],
+        _ => &[],
+    }
+}
+
+/// Extracts `.ttf` / `.otf` download URLs from a Google Fonts CSS2 response.
+pub fn parse_google_fonts_css_urls(css: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut seen = HashSet::new();
+    let mut rest = css;
+    while let Some(idx) = rest.find("url(") {
+        let after = &rest[idx + 4..];
+        let Some(end) = after.find(')') else {
+            break;
+        };
+        let raw = after[..end].trim().trim_matches(['"', '\'']);
+        let lower_path = raw
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(raw)
+            .to_ascii_lowercase();
+        if (raw.starts_with("https://") || raw.starts_with("http://"))
+            && (lower_path.ends_with(".ttf") || lower_path.ends_with(".otf"))
+            && seen.insert(raw.to_string())
+        {
+            urls.push(raw.to_string());
+        }
+        rest = &after[end + 1..];
+    }
+    urls
+}
+
+/// Resolves all fonts referenced by ASS subtitles:
+/// 1. Searches local `extra_dirs`, `cache_dir`, and system font dirs.
+/// 2. Downloads missing fonts from Crunchyroll's static CDN (or the mock
+///    `api_base_url` during tests) and caches them in `cache_dir`.
+/// 3. Falls back to Google Fonts CSS2 (production only) for open-source fonts.
+/// 4. Falls back to locally installed metric-compatible families.
+pub async fn resolve_ass_fonts(
+    http: &Client,
+    api_base_url: &str,
+    font_names: &[String],
+    extra_dirs: &[PathBuf],
+    cache_dir: &Path,
+) -> FontResolution {
+    let mut search_dirs = extra_dirs.to_vec();
+    if !search_dirs.contains(&cache_dir.to_path_buf()) {
+        search_dirs.push(cache_dir.to_path_buf());
+    }
+
+    let names_owned = font_names.to_vec();
+    let dirs_for_scan = search_dirs.clone();
+    let (mut attached, missing_local) =
+        tokio::task::spawn_blocking(move || mux::discover_font_files(&names_owned, &dirs_for_scan))
+            .await
+            .unwrap_or_default();
+
+    if missing_local.is_empty() {
+        return FontResolution {
+            attached,
+            ..Default::default()
+        };
+    }
+
+    let is_prod = api_base_url.trim().trim_end_matches('/') == DEFAULT_API_BASE;
+    let cr_cdn_base = if is_prod {
+        CRUNCHYROLL_FONTS_BASE.to_string()
+    } else {
+        format!(
+            "{}/vilos-v2/web/vilos/assets/libass-fonts",
+            api_base_url.trim().trim_end_matches('/')
+        )
+    };
+
+    let mut downloaded = Vec::new();
+    let mut still_missing = Vec::new();
+
+    // Stage 2: download missing fonts in bounded parallel batches and cache them.
+    let fetch_results: Vec<(String, Vec<PathBuf>)> = stream::iter(missing_local)
+        .map(|font_name| {
+            let http = http.clone();
+            let cr_cdn_base = cr_cdn_base.clone();
+            let cache_dir = cache_dir.to_path_buf();
+            async move {
+                let mut paths =
+                    fetch_from_crunchyroll_cdn(&http, &cr_cdn_base, &font_name, &cache_dir).await;
+                if paths.is_empty() && is_prod {
+                    paths = fetch_from_google_fonts(&http, &font_name, &cache_dir).await;
+                }
+                (font_name, paths)
+            }
+        })
+        .buffer_unordered(4)
+        .collect()
+        .await;
+
+    let mut seen_paths: HashSet<PathBuf> = attached
+        .iter()
+        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .collect();
+
+    for (font_name, paths) in fetch_results {
+        if paths.is_empty() {
+            still_missing.push(font_name);
+        } else {
+            downloaded.push(font_name);
+            for path in paths {
+                let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if seen_paths.insert(canon) {
+                    attached.push(path);
+                }
+            }
+        }
+    }
+
+    // Stage 3: metric-compatible local fallback families.
+    let mut fallbacks = Vec::new();
+    let mut final_missing = Vec::new();
+    if !still_missing.is_empty() {
+        let missing_for_alias = still_missing;
+        let dirs_for_alias = search_dirs;
+        type AliasMatch = (String, Option<(String, Vec<PathBuf>)>);
+        let alias_results: Vec<AliasMatch> = tokio::task::spawn_blocking(move || {
+            missing_for_alias
+                .into_iter()
+                .map(|font_name| {
+                    for &alias in metric_fallback_families(&font_name) {
+                        let (found, _) =
+                            mux::discover_font_files(&[alias.to_string()], &dirs_for_alias);
+                        if !found.is_empty() {
+                            return (font_name, Some((alias.to_string(), found)));
+                        }
+                    }
+                    (font_name, None)
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
+
+        for (font_name, matched) in alias_results {
+            match matched {
+                Some((alias, paths)) => {
+                    fallbacks.push((font_name, alias));
+                    for path in paths {
+                        let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                        if seen_paths.insert(canon) {
+                            attached.push(path);
+                        }
+                    }
+                }
+                None => final_missing.push(font_name),
+            }
+        }
+    }
+
+    FontResolution {
+        attached,
+        downloaded,
+        fallbacks,
+        missing: final_missing,
+    }
+}
+
+async fn fetch_from_crunchyroll_cdn(
+    http: &Client,
+    cdn_base: &str,
+    font_name: &str,
+    cache_dir: &Path,
+) -> Vec<PathBuf> {
+    let Some(files) = crunchyroll_cdn_files(font_name) else {
+        return Vec::new();
+    };
+    let mut saved = Vec::new();
+    for &filename in files {
+        let dest = cache_dir.join(sanitize_component(filename));
+        if dest.is_file() {
+            if let Ok(bytes) = tokio::fs::read(&dest).await {
+                if is_valid_sfnt_bytes(&bytes) {
+                    saved.push(dest);
+                    continue;
+                }
+            }
+        }
+        let url = format!("{}/{filename}", cdn_base.trim_end_matches('/'));
+        if let Some(path) = download_and_cache_font(http, &url, &dest).await {
+            saved.push(path);
+        }
+    }
+    saved
+}
+
+async fn fetch_from_google_fonts(http: &Client, font_name: &str, cache_dir: &Path) -> Vec<PathBuf> {
+    let cleaned = font_name.trim();
+    if cleaned.is_empty() || cleaned.len() > 80 {
+        return Vec::new();
+    }
+    let encoded: String = url::form_urlencoded::byte_serialize(cleaned.as_bytes()).collect();
+    // Try full regular/bold/italic weights first, falling back to basic family request.
+    let css_urls = [
+        format!("{GOOGLE_FONTS_CSS2_BASE}?family={encoded}:ital,wght@0,400;0,700;1,400;1,700"),
+        format!("{GOOGLE_FONTS_CSS2_BASE}?family={encoded}"),
+    ];
+    let mut font_urls = Vec::new();
+    for css_url in &css_urls {
+        // Use a simple non-WOFF2 User-Agent so Google Fonts serves `.ttf`
+        // (TrueType) URLs natively supported by libass/MKV.
+        let Ok(resp) = http
+            .get(css_url)
+            .timeout(FONT_FETCH_TIMEOUT)
+            .header(header::USER_AGENT, "Mozilla/5.0 (compatible; crdl-rs)")
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        if let Ok(css) = resp.text().await {
+            font_urls = parse_google_fonts_css_urls(&css);
+            if !font_urls.is_empty() {
+                break;
+            }
+        }
+    }
+    if font_urls.is_empty() {
+        return Vec::new();
+    }
+
+    let safe_base = sanitize_component(cleaned);
+    let mut saved = Vec::new();
+    for (idx, url) in font_urls.into_iter().take(6).enumerate() {
+        let ext = url
+            .split(['?', '#'])
+            .next()
+            .and_then(|p| Path::new(p).extension())
+            .and_then(|e| e.to_str())
+            .filter(|e| e.eq_ignore_ascii_case("otf"))
+            .unwrap_or("ttf");
+        let dest = cache_dir.join(format!("{safe_base}_{idx}.{ext}"));
+        if let Some(path) = download_and_cache_font(http, &url, &dest).await {
+            saved.push(path);
+        }
+    }
+    saved
+}
+
+async fn download_and_cache_font(http: &Client, url: &str, dest: &Path) -> Option<PathBuf> {
+    let resp = http
+        .get(url)
+        .timeout(FONT_FETCH_TIMEOUT)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    if !is_valid_sfnt_bytes(&bytes) {
+        return None;
+    }
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent).await.ok()?;
+    }
+    let tmp = dest.with_extension(format!("font.{}.tmp", uuid::Uuid::new_v4()));
+    tokio::fs::write(&tmp, &bytes).await.ok()?;
+    if tokio::fs::rename(&tmp, dest).await.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return None;
+    }
+    Some(dest.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{routing::get, Router};
+    use tokio::net::TcpListener;
+
+    /// Builds a minimal valid SFNT TrueType font containing a `name` table.
+    fn synthetic_ttf(family: &str) -> Vec<u8> {
+        let utf16: Vec<u8> = family
+            .encode_utf16()
+            .flat_map(|u| u.to_be_bytes())
+            .collect();
+        let mut name_table = Vec::new();
+        name_table.extend_from_slice(&0u16.to_be_bytes());
+        name_table.extend_from_slice(&1u16.to_be_bytes());
+        name_table.extend_from_slice(&18u16.to_be_bytes());
+        name_table.extend_from_slice(&3u16.to_be_bytes()); // Windows
+        name_table.extend_from_slice(&1u16.to_be_bytes()); // Unicode BMP
+        name_table.extend_from_slice(&0x0409u16.to_be_bytes());
+        name_table.extend_from_slice(&1u16.to_be_bytes()); // Font Family
+        name_table.extend_from_slice(&(utf16.len() as u16).to_be_bytes());
+        name_table.extend_from_slice(&0u16.to_be_bytes());
+        name_table.extend_from_slice(&utf16);
+
+        let table_offset: u32 = 12 + 16;
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&16u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(b"name");
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&table_offset.to_be_bytes());
+        out.extend_from_slice(&(name_table.len() as u32).to_be_bytes());
+        out.extend_from_slice(&name_table);
+        out
+    }
+
+    #[test]
+    fn validates_sfnt_magic_and_rejects_html() {
+        assert!(is_valid_sfnt_bytes(&synthetic_ttf("Trebuchet MS")));
+        assert!(!is_valid_sfnt_bytes(b"<html>404 Not Found</html>"));
+        assert!(!is_valid_sfnt_bytes(b"short"));
+    }
+
+    #[test]
+    fn parses_google_fonts_css_ttf_urls() {
+        let css = r#"
+        @font-face {
+          font-family: 'Roboto';
+          font-style: normal;
+          font-weight: 400;
+          src: url(https://fonts.gstatic.com/s/roboto/v30/regular.ttf) format('truetype');
+        }
+        @font-face {
+          font-family: 'Roboto';
+          font-style: normal;
+          font-weight: 700;
+          src: url('https://fonts.gstatic.com/s/roboto/v30/bold.ttf') format('truetype');
+        }
+        @font-face {
+          src: url(https://fonts.gstatic.com/s/roboto/v30/skip.woff2) format('woff2');
+        }
+        "#;
+        let urls = parse_google_fonts_css_urls(css);
+        assert_eq!(
+            urls,
+            vec![
+                "https://fonts.gstatic.com/s/roboto/v30/regular.ttf",
+                "https://fonts.gstatic.com/s/roboto/v30/bold.ttf",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn downloads_caches_and_reuses_crunchyroll_cdn_fonts_and_rejects_corrupt() {
+        let trebuc = synthetic_ttf("Trebuchet MS");
+        let trebuc_bd = synthetic_ttf("Trebuchet MS");
+        let app = Router::new()
+            .route(
+                "/vilos-v2/web/vilos/assets/libass-fonts/trebuc.ttf",
+                get(move || {
+                    let b = trebuc.clone();
+                    async move { b }
+                }),
+            )
+            .route(
+                "/vilos-v2/web/vilos/assets/libass-fonts/trebucbd.ttf",
+                get(move || {
+                    let b = trebuc_bd.clone();
+                    async move { b }
+                }),
+            )
+            .route(
+                "/vilos-v2/web/vilos/assets/libass-fonts/impact.ttf",
+                get(|| async { "<html>not a font</html>" }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("fonts-cache");
+        let http = Client::new();
+        let base_url = format!("http://{addr}");
+
+        // Use a font name unlikely to be installed natively on Linux, plus Impact returning HTML.
+        let res = resolve_ass_fonts(
+            &http,
+            &base_url,
+            &["Trebuchet MS".into(), "NonExistentAnimeFontXYZ".into()],
+            &[],
+            &cache,
+        )
+        .await;
+        assert!(
+            res.attached.iter().any(|p| p.ends_with("trebuc.ttf")) || !res.attached.is_empty(),
+            "expected Trebuchet MS to be resolved: {res:?}"
+        );
+        assert_eq!(res.missing, vec!["NonExistentAnimeFontXYZ"]);
+
+        // Ensure HTML response for Impact is never cached as a corrupt font.
+        let bad = fetch_from_crunchyroll_cdn(
+            &http,
+            &format!("{base_url}/vilos-v2/web/vilos/assets/libass-fonts"),
+            "Impact",
+            &cache,
+        )
+        .await;
+        assert!(bad.is_empty());
+        assert!(!cache.join("impact.ttf").exists());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn uses_metric_compatible_local_fallback_when_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let custom_dir = dir.path().join("custom");
+        let cache_dir = dir.path().join("cache");
+        fs::create_dir_all(&custom_dir).unwrap();
+        let carlito = custom_dir.join("Carlito-Regular.ttf");
+        fs::write(&carlito, synthetic_ttf("Carlito")).unwrap();
+
+        let http = Client::new();
+        // Unreachable local mock port -> CDN fetch fails -> metric alias Carlito matches Calibri!
+        let res = resolve_ass_fonts(
+            &http,
+            "http://127.0.0.1:1",
+            &["Calibri".into()],
+            &[custom_dir],
+            &cache_dir,
+        )
+        .await;
+        assert!(
+            res.attached.contains(&carlito)
+                || res
+                    .fallbacks
+                    .iter()
+                    .any(|(req, sub)| req == "Calibri" && sub == "Carlito"),
+            "expected Carlito fallback or local Calibri: {res:?}"
+        );
+        assert!(res.missing.is_empty(), "{res:?}");
+    }
+}

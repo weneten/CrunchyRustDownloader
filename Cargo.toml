@@ -1,0 +1,51 @@
+[package]
+name = "crdl-rs"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Sequential Crunchyroll downloader with native Widevine L3 (Rust), CLI and Web UI"
+license = "MIT"
+default-run = "crdl"
+
+[lib]
+name = "crdl_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "crdl"
+path = "src/main.rs"
+
+[dependencies]
+aes = "0.8"
+axum = "0.8"
+base64 = "0.22"
+block-padding = "0.3"
+cbc = { version = "0.1", features = ["alloc", "block-padding"] }
+clap = { version = "4", features = ["derive"] }
+cmac = "0.7"
+ctr = "0.9"
+futures = "0.3"
+hex = "0.4"
+hmac = "0.12"
+indicatif = "0.17"
+prost = "0.13"
+rand = "0.8"
+# HTTP/2 is required: Cloudflare answers HTTP/1.1 requests from reqwest
+# (hyper writes header names in lowercase) with a 403 challenge.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "gzip", "stream"] }
+roxmltree = "0.20"
+rsa = { version = "0.9.8", features = ["sha1", "sha2", "pem"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "io-util", "process", "time", "sync", "signal"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"

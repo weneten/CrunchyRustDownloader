@@ -1,0 +1,17 @@
+/target
+*.parts/
+
+# Downloads and working files
+*.mkv
+.crdl-rs-work/
+.crdl-rs-debug/
+.crdl-rs-archive.json
+.crdl-*.part
+.crdl-*.ffmeta
+
+# Credentials and local config
+*.wvd
+client_id.bin
+private_key.pem
+config.toml
+.env
