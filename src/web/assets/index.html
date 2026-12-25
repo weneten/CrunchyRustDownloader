@@ -627,11 +627,19 @@
                 <div class="field-label-row">
                   <span class="field-label">MKV Attachments (Fonts / Extra Files)<span class="info-tip" tabindex="0" data-tip="Files attached to every muxed MKV (e.g. custom TrueType/OpenType fonts for styled ASS subtitles).">i</span></span>
                   <label class="btn btn-secondary btn-xs file-btn">
-                    + Upload Font / Attachment
-                    <input type="file" id="file-attachment" accept=".ttf,.otf,.ttc,.woff,.woff2,*/*" hidden>
+                    + Upload Fonts / Attachments
+                    <input type="file" id="file-attachment" accept=".ttf,.otf,.ttc,.woff,.woff2,*/*" multiple hidden>
                   </label>
                 </div>
-                <div id="cfg-attachments-list" class="attachment-list"></div>
+                <div id="attachment-upload" class="upload-progress hidden" aria-live="polite">
+                  <div class="upload-progress-head">
+                    <span id="attachment-upload-label">Uploading…</span>
+                    <span id="attachment-upload-count" class="muted-text"></span>
+                  </div>
+                  <div class="progress-track"><div class="progress-fill" id="attachment-upload-total"></div></div>
+                  <div id="attachment-upload-files" class="upload-file-list"></div>
+                </div>
+                <div id="cfg-attachments-list" class="attachment-list" title="Drop font files here to upload them"></div>
               </div>
             </div>
           </div>

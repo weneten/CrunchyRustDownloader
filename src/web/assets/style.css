@@ -599,6 +599,17 @@ input[type="checkbox"]:indeterminate {
 .attachment-list { display: grid; gap: 6px; }
 .attachment-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 6px 6px 12px; border-radius: var(--r-sm); background: var(--panel); font-size: 13px; }
 .attachment-empty { color: var(--text-3); font-size: 13px; }
+.attachment-list.drop-target { outline: 2px dashed var(--accent); outline-offset: 4px; border-radius: var(--r-sm); }
+.upload-progress { display: grid; gap: 8px; margin-bottom: 8px; padding: 10px 12px; border-radius: var(--r-sm); background: var(--panel); font-size: 13px; }
+.upload-progress-head { display: flex; justify-content: space-between; gap: 12px; }
+.upload-file-list { display: grid; gap: 6px; max-height: 220px; overflow-y: auto; }
+.upload-file { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px 12px; }
+.upload-file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.upload-file-status { color: var(--text-3); font-variant-numeric: tabular-nums; }
+.upload-file-status.ok { color: var(--green); }
+.upload-file-status.fail { color: var(--red); }
+.upload-file .progress-track { grid-column: 1 / -1; }
+.upload-file .progress-fill, .upload-progress > .progress-track .progress-fill { transition: transform 0.15s linear, background-color 0.3s; }
 .info-tip {
   display: inline-grid;
   place-items: center;

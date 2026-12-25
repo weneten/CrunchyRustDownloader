@@ -2253,6 +2253,95 @@
     }
   }
 
+  // POST one file to /api/upload, reporting upload progress (fetch cannot).
+  function uploadWithProgress(kind, file, onProgress) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', `/api/upload?kind=${encodeURIComponent(kind)}&filename=${encodeURIComponent(file.name)}`);
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      xhr.upload.onprogress = (ev) => { if (ev.lengthComputable) onProgress(ev.loaded / ev.total); };
+      xhr.onload = () => {
+        let data = null;
+        try { data = xhr.responseText ? JSON.parse(xhr.responseText) : null; } catch { data = { error: xhr.responseText }; }
+        if (xhr.status >= 200 && xhr.status < 300) resolve(data);
+        else reject(new Error((data && (data.error || data.message)) || `HTTP ${xhr.status}`));
+      };
+      xhr.onerror = () => reject(new Error('network error'));
+      xhr.send(file);
+    });
+  }
+
+  function setUploadBar(fill, fraction, stateClass) {
+    fill.className = `progress-fill${stateClass ? ` ${stateClass}` : ''}`;
+    fill.style.transform = `translateX(${(Math.min(1, fraction) * 100 - 100).toFixed(2)}%)`;
+  }
+
+  // Uploads several fonts/attachments one after another (each request updates the config,
+  // so they must not overlap) with a bar per file and one for the whole batch.
+  async function uploadAttachments(files) {
+    files = [...files].filter((f) => f && f.size >= 0);
+    if (!files.length) return;
+    const box = $('#attachment-upload');
+    const list = $('#attachment-upload-files');
+    const total = $('#attachment-upload-total');
+    const totalBytes = files.reduce((n, f) => n + f.size, 0) || 1;
+    list.innerHTML = files.map((f, i) => `
+      <div class="upload-file" data-upload="${i}">
+        <span class="upload-file-name mono" title="${esc(f.name)}">${esc(f.name)}</span>
+        <span class="upload-file-status">waiting</span>
+        <div class="progress-track slim"><div class="progress-fill"></div></div>
+      </div>`).join('');
+    box.classList.remove('hidden');
+    $('#attachment-upload-label').textContent = 'Uploading…';
+    setUploadBar(total, 0);
+    let doneBytes = 0;
+    const ok = [];
+    const failed = [];
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      const row = list.querySelector(`[data-upload="${i}"]`);
+      const status = row.querySelector('.upload-file-status');
+      const fill = row.querySelector('.progress-fill');
+      $('#attachment-upload-count').textContent = `${i + 1} / ${files.length}`;
+      row.scrollIntoView({ block: 'nearest' });
+      try {
+        const res = await uploadWithProgress('attachment', f, (frac) => {
+          setUploadBar(fill, frac);
+          status.textContent = `${Math.round(frac * 100)}%`;
+          setUploadBar(total, (doneBytes + frac * f.size) / totalBytes);
+        });
+        if (res && res.config) state.config = res.config;
+        setUploadBar(fill, 1, 'done');
+        status.textContent = 'uploaded';
+        status.className = 'upload-file-status ok';
+        ok.push(f.name);
+      } catch (err) {
+        setUploadBar(fill, 1, 'failed');
+        status.textContent = err.message;
+        status.className = 'upload-file-status fail';
+        failed.push(f.name);
+      }
+      doneBytes += f.size;
+      setUploadBar(total, doneBytes / totalBytes, failed.length ? 'failed' : '');
+    }
+    if (state.config) {
+      renderSetupBanner();
+      populateSettingsForm(state.config);
+    }
+    if (!failed.length) setUploadBar(total, 1, 'done');
+    $('#attachment-upload-count').textContent = '';
+    $('#attachment-upload-label').textContent = failed.length
+      ? `${ok.length} of ${files.length} uploaded, ${failed.length} failed`
+      : `${ok.length} file(s) uploaded`;
+    toast($('#attachment-upload-label').textContent, failed.length ? 'error' : 'success');
+    if (!failed.length) setTimeout(() => box.classList.add('hidden'), 6000);
+    // New fonts (or new versions) can also fix episodes that are already finished.
+    const fonts = ok.filter((n) => /\.(ttf|otf|ttc)$/i.test(n));
+    if (fonts.length && window.confirm(`${fonts.length} font file(s) uploaded.\n\nUpdate the fonts of finished episodes in the Library now? Episodes that need these fonts get them added, or swapped if they contain an older version. Nothing is downloaded again.`)) {
+      retryFonts({ all: true }, null);
+    }
+  }
+
   async function uploadAssetFile(kind, inputEl) {
     const file = inputEl.files && inputEl.files[0];
     if (!file) return;
@@ -2269,11 +2358,6 @@
         populateSettingsForm(state.config);
       }
       toast(`Uploaded ${file.name} -> ${res.path || 'saved'}`, 'success');
-      // A new font (version) can also fix episodes that are already finished.
-      if (kind === 'attachment' && /\.(ttf|otf|ttc)$/i.test(file.name)
-          && window.confirm(`${file.name} uploaded.\n\nUpdate the fonts of finished episodes in the Library now? Episodes that need this font get it added, or swapped if they contain an older version. Nothing is downloaded again.`)) {
-        retryFonts({ all: true }, null);
-      }
     } catch (err) {
       toast(`Upload failed: ${err.message}`, 'error');
     } finally {
@@ -3016,7 +3100,25 @@
     $('#file-wvd').addEventListener('change', (ev) => uploadAssetFile('wvd', ev.target));
     $('#file-client-id').addEventListener('change', (ev) => uploadAssetFile('client_id', ev.target));
     $('#file-private-key').addEventListener('change', (ev) => uploadAssetFile('private_key', ev.target));
-    $('#file-attachment').addEventListener('change', (ev) => uploadAssetFile('attachment', ev.target));
+    $('#file-attachment').addEventListener('change', async (ev) => {
+      const input = ev.target;
+      const files = [...(input.files || [])];
+      input.value = '';
+      await uploadAttachments(files);
+    });
+    const dropZone = $('#cfg-attachments-list');
+    dropZone.addEventListener('dragover', (ev) => {
+      if (!ev.dataTransfer || ![...ev.dataTransfer.types].includes('Files')) return;
+      ev.preventDefault();
+      dropZone.classList.add('drop-target');
+    });
+    dropZone.addEventListener('dragleave', () => dropZone.classList.remove('drop-target'));
+    dropZone.addEventListener('drop', (ev) => {
+      if (!ev.dataTransfer || !ev.dataTransfer.files.length) return;
+      ev.preventDefault();
+      dropZone.classList.remove('drop-target');
+      uploadAttachments(ev.dataTransfer.files);
+    });
 
     // Logs controls
     $('#logs-filter-input').addEventListener('input', (ev) => {
