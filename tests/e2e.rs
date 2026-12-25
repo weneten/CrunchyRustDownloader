@@ -393,6 +393,43 @@ async fn series_download_retries_same_episode_and_never_skips_ahead() {
 }
 
 #[tokio::test]
+async fn retry_after_header_extends_the_cooldown() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = base_config(&server, dir.path());
+    config.main_language.clear();
+    // The configured cooldown is far shorter than what the server asks for.
+    config.cooldown = "50ms".into();
+    config.max_retries = 3;
+    config.output_template = "{series}/{episode:02}.mkv".into();
+    let cfg_path = save_config(&config, dir.path());
+    let cfg = cfg_path.to_string_lossy().to_string();
+
+    server.push_playback_failures([MockFailure::PlaybackRateLimitRetryAfter(1)]);
+
+    let out = run_cli(&[
+        "download",
+        "https://www.crunchyroll.com/watch/GE001",
+        "--config",
+        &cfg,
+    ])
+    .await;
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(text.contains("server asked for"), "{text}");
+
+    let inner = server.state.inner.lock().unwrap();
+    assert_eq!(inner.playback_requests.len(), 2, "one retry expected");
+    let gap = inner.playback_requests[1]
+        .at
+        .duration_since(inner.playback_requests[0].at);
+    assert!(
+        gap >= Duration::from_millis(950),
+        "Retry-After of 1s was not honoured: {gap:?}"
+    );
+}
+
+#[tokio::test]
 async fn concurrent_engine_downloads_are_serialized_and_retry_license_429() {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();

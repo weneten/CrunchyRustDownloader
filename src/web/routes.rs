@@ -125,7 +125,7 @@ impl From<CrdlError> for ApiError {
         let status = match &err {
             CrdlError::InvalidInput(_) | CrdlError::Config(_) => StatusCode::BAD_REQUEST,
             CrdlError::Auth(_) => StatusCode::UNAUTHORIZED,
-            CrdlError::RateLimited(_) | CrdlError::StreamLimit(_) => StatusCode::TOO_MANY_REQUESTS,
+            CrdlError::RateLimited(..) | CrdlError::StreamLimit(_) => StatusCode::TOO_MANY_REQUESTS,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         Self {

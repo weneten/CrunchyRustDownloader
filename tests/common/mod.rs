@@ -52,6 +52,8 @@ pub enum MockFailure {
     PlaybackStreamLimit,
     /// Playback returns HTTP 429 with a rate limit error.
     PlaybackRateLimit,
+    /// Playback returns HTTP 429 with a `Retry-After: <secs>` header.
+    PlaybackRateLimitRetryAfter(u64),
     /// License returns HTTP 429.
     LicenseRateLimit,
     /// License returns 400 with TOO_MANY_ACTIVE_STREAMS in the body.
@@ -557,6 +559,15 @@ async fn playback(
             StatusCode::TOO_MANY_REQUESTS,
             serde_json::json!({"error": "429 Too Many Requests", "reason": "simulated"}),
         ),
+        Some(MockFailure::PlaybackRateLimitRetryAfter(secs)) => {
+            let mut resp = json_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                serde_json::json!({"error": "429 Too Many Requests", "reason": "simulated"}),
+            );
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, secs.to_string().parse().unwrap());
+            resp
+        }
         Some(MockFailure::LicenseRateLimit)
         | Some(MockFailure::LicenseStreamLimit)
         | Some(MockFailure::LicenseDrmError) => {
@@ -813,7 +824,9 @@ async fn license(State(state): State<Arc<MockState>>, headers: HeaderMap, body: 
         Some(MockFailure::LicenseDrmError) => {
             (StatusCode::FORBIDDEN, "DRM error: license denied by mock").into_response()
         }
-        Some(MockFailure::PlaybackStreamLimit) | Some(MockFailure::PlaybackRateLimit) => {
+        Some(MockFailure::PlaybackStreamLimit)
+        | Some(MockFailure::PlaybackRateLimit)
+        | Some(MockFailure::PlaybackRateLimitRetryAfter(_)) => {
             (StatusCode::INTERNAL_SERVER_ERROR, "unexpected mock failure").into_response()
         }
         None => {

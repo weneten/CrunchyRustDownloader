@@ -33,9 +33,9 @@ use crate::{
     mux::{self, AudioInput, EpisodeMetadata, MuxExtras, MuxRequest, SubtitleInput},
     util::{
         canonical_locale, clean_season_title, contains_all, format_bytes, format_bytes_speed,
-        format_duration, is_all_token, parse_languages, render_output_template, same_locale,
-        sanitize_component, EpisodeNumber, EpisodeSpec, FilenameChars, OutputMeta, SeasonSpec,
-        TrackNameLang,
+        format_duration, is_all_token, parse_languages, render_output_template,
+        retry_after_from_headers, same_locale, sanitize_component, EpisodeNumber, EpisodeSpec,
+        FilenameChars, OutputMeta, SeasonSpec, TrackNameLang,
     },
     widevine::{self, content_keys, ContentKey, Device},
 };
@@ -801,8 +801,12 @@ impl DownloadEngine {
             });
             return;
         }
+        let requested = cause
+            .retry_after()
+            .map(|ra| format!(", server asked for {}", format_duration(ra)))
+            .unwrap_or_default();
         self.log(format!(
-            "Rate/stream limit ({cause}). Waiting {} [{}] and retrying the same episode (attempt {}).",
+            "Rate/stream limit ({cause}{requested}). Waiting {} [{}] and retrying the same episode (attempt {}).",
             format_duration(wait),
             label,
             attempt + 1
@@ -837,7 +841,7 @@ impl DownloadEngine {
                     if attempt >= self.opts.max_retries {
                         return Err(err);
                     }
-                    let wait = self.opts.cooldown.saturating_mul(1u32 << attempt.min(16));
+                    let wait = cooldown_wait(self.opts.cooldown, attempt, &err);
                     self.wait_cooldown(label, attempt, wait, &err).await;
                     attempt += 1;
                 }
@@ -1229,7 +1233,7 @@ impl DownloadEngine {
                         });
                         return Err(err);
                     }
-                    let wait = self.opts.cooldown.saturating_mul(1u32 << attempt.min(16));
+                    let wait = cooldown_wait(self.opts.cooldown, attempt, &err);
                     tokio::select! {
                         () = self.wait_cooldown(&label, attempt, wait, &err) => {}
                         () = self.cancelled() => return Err(CrdlError::Cancelled),
@@ -2172,6 +2176,7 @@ impl DownloadEngine {
 
         let max_attempts = self.opts.max_retries.max(2) + 1;
         let mut saw_rate_limit = false;
+        let mut retry_after: Option<Duration> = None;
         let mut last_error = String::new();
         for attempt in 0..max_attempts {
             if attempt > 0 {
@@ -2193,6 +2198,13 @@ impl DownloadEngine {
             if !status.is_success() {
                 if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                     saw_rate_limit = true;
+                    // The server named a wait time: stop hammering it and let
+                    // the episode-level cooldown wait at least that long.
+                    retry_after = retry_after_from_headers(response.headers());
+                    if retry_after.is_some() {
+                        last_error = format!("HTTP {}", status.as_u16());
+                        break;
+                    }
                 }
                 last_error = format!("HTTP {}", status.as_u16());
                 continue;
@@ -2263,9 +2275,10 @@ impl DownloadEngine {
         }
         let _ = tokio::fs::remove_file(path).await;
         if saw_rate_limit {
-            Err(CrdlError::RateLimited(format!(
-                "HTTP 429 while loading {track_desc}: {last_error}"
-            )))
+            Err(CrdlError::RateLimited(
+                format!("HTTP 429 while loading {track_desc}: {last_error}"),
+                retry_after,
+            ))
         } else {
             Err(CrdlError::Download(format!(
                 "Could not load {track_desc} after {max_attempts} attempts: {last_error}"
@@ -2307,6 +2320,7 @@ impl DownloadEngine {
     async fn fetch_segment_with_retry(&self, segment: &Segment, label: &str) -> Result<Vec<u8>> {
         let max_attempts = self.opts.max_retries.max(2) + 1;
         let mut saw_rate_limit = false;
+        let mut retry_after: Option<Duration> = None;
         let mut last_error = String::new();
         let range = segment
             .range
@@ -2335,6 +2349,13 @@ impl DownloadEngine {
             if !status.is_success() {
                 if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                     saw_rate_limit = true;
+                    // The server named a wait time: stop hammering it and let
+                    // the episode-level cooldown wait at least that long.
+                    retry_after = retry_after_from_headers(response.headers());
+                    if retry_after.is_some() {
+                        last_error = format!("HTTP {}", status.as_u16());
+                        break;
+                    }
                 }
                 last_error = format!("HTTP {}", status.as_u16());
                 continue;
@@ -2363,10 +2384,13 @@ impl DownloadEngine {
             }
         }
         if saw_rate_limit {
-            Err(CrdlError::RateLimited(format!(
-                "HTTP 429 for segment {} ({label}): {last_error}",
-                segment.url
-            )))
+            Err(CrdlError::RateLimited(
+                format!(
+                    "HTTP 429 for segment {} ({label}): {last_error}",
+                    segment.url
+                ),
+                retry_after,
+            ))
         } else {
             Err(CrdlError::Download(format!(
                 "Could not load segment {} after {max_attempts} attempts: {last_error}",
@@ -2378,6 +2402,7 @@ impl DownloadEngine {
     async fn fetch_media_bytes_with_retry(&self, url: &str, what: &str) -> Result<Vec<u8>> {
         let max_attempts = self.opts.max_retries.max(2) + 1;
         let mut saw_rate_limit = false;
+        let mut retry_after: Option<Duration> = None;
         let mut last_error = String::new();
         let absolute = if url.starts_with("http://") || url.starts_with("https://") {
             url.to_string()
@@ -2407,6 +2432,13 @@ impl DownloadEngine {
             if !status.is_success() {
                 if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                     saw_rate_limit = true;
+                    // The server named a wait time: stop hammering it and let
+                    // the episode-level cooldown wait at least that long.
+                    retry_after = retry_after_from_headers(response.headers());
+                    if retry_after.is_some() {
+                        last_error = format!("HTTP {}", status.as_u16());
+                        break;
+                    }
                 }
                 last_error = format!("HTTP {}", status.as_u16());
                 continue;
@@ -2420,9 +2452,10 @@ impl DownloadEngine {
             }
         }
         if saw_rate_limit {
-            Err(CrdlError::RateLimited(format!(
-                "HTTP 429 for {what}: {last_error}"
-            )))
+            Err(CrdlError::RateLimited(
+                format!("HTTP 429 for {what}: {last_error}"),
+                retry_after,
+            ))
         } else {
             Err(CrdlError::Download(format!(
                 "Could not load {what} after {max_attempts} attempts: {last_error}"
@@ -2878,6 +2911,15 @@ pub fn match_locale(available: &[String], wanted: &str) -> Option<String> {
     canonical_locale(available, wanted)
 }
 
+/// Wait time before retrying after a rate/stream limit: the configured
+/// cooldown doubled per attempt, but never shorter than a `Retry-After` the
+/// server sent.
+fn cooldown_wait(base: Duration, attempt: u32, err: &CrdlError) -> Duration {
+    let backoff = base.saturating_mul(1u32 << attempt.min(16));
+    err.retry_after()
+        .map_or(backoff, |requested| backoff.max(requested))
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -2885,6 +2927,24 @@ pub fn match_locale(available: &[String], wanted: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cooldown_wait_respects_retry_after_but_never_shortens_backoff() {
+        let base = Duration::from_secs(60);
+        let plain = CrdlError::rate_limited("HTTP 429");
+        assert_eq!(cooldown_wait(base, 0, &plain), Duration::from_secs(60));
+        assert_eq!(cooldown_wait(base, 2, &plain), Duration::from_secs(240));
+
+        let longer = CrdlError::RateLimited("HTTP 429".into(), Some(Duration::from_secs(300)));
+        assert_eq!(cooldown_wait(base, 0, &longer), Duration::from_secs(300));
+        assert_eq!(cooldown_wait(base, 3, &longer), Duration::from_secs(480));
+
+        let shorter = CrdlError::RateLimited("HTTP 429".into(), Some(Duration::from_secs(5)));
+        assert_eq!(cooldown_wait(base, 0, &shorter), Duration::from_secs(60));
+
+        let stream = CrdlError::StreamLimit("TOO_MANY_ACTIVE_STREAMS".into());
+        assert_eq!(cooldown_wait(base, 1, &stream), Duration::from_secs(120));
+    }
 
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()

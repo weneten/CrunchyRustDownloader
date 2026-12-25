@@ -401,6 +401,7 @@ dependencies = [
  "futures",
  "hex",
  "hmac",
+ "httpdate",
  "indicatif",
  "prost",
  "rand 0.8.8",

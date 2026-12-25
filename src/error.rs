@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use thiserror::Error;
 
 /// Central error type. Rate and stream limits are separate variants so that
@@ -7,8 +9,10 @@ use thiserror::Error;
 pub enum CrdlError {
     #[error("Authentication failed: {0}")]
     Auth(String),
+    /// The second field is the wait time the server asked for via a
+    /// `Retry-After` header, if it sent one.
     #[error("Rate limit reached: {0}")]
-    RateLimited(String),
+    RateLimited(String, Option<Duration>),
     #[error("Stream limit reached: {0}")]
     StreamLimit(String),
     #[error("Widevine error: {0}")]
@@ -39,7 +43,7 @@ pub type Result<T> = std::result::Result<T, CrdlError>;
 impl CrdlError {
     /// Errors for which the same episode is retried after a cooldown.
     pub fn is_rate_limit(&self) -> bool {
-        matches!(self, CrdlError::RateLimited(_) | CrdlError::StreamLimit(_))
+        matches!(self, CrdlError::RateLimited(..) | CrdlError::StreamLimit(_))
     }
 
     /// Errors that affect every further episode, so that continuing is pointless.
@@ -53,7 +57,20 @@ impl CrdlError {
 
     pub fn rate_limit_message(&self) -> Option<&str> {
         match self {
-            CrdlError::RateLimited(msg) | CrdlError::StreamLimit(msg) => Some(msg),
+            CrdlError::RateLimited(msg, _) | CrdlError::StreamLimit(msg) => Some(msg),
+            _ => None,
+        }
+    }
+
+    /// HTTP 429 without a known server-requested wait time.
+    pub fn rate_limited(msg: impl Into<String>) -> Self {
+        CrdlError::RateLimited(msg.into(), None)
+    }
+
+    /// Wait time requested by the server (`Retry-After`) for a rate limit.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            CrdlError::RateLimited(_, retry_after) => *retry_after,
             _ => None,
         }
     }

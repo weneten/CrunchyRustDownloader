@@ -15,7 +15,7 @@ use crate::{
     auth::{TokenProvider, STATIC_ORIGIN, STATIC_REFERER, USER_AGENT},
     config::Config,
     error::{CrdlError, Result},
-    util::EpisodeNumber,
+    util::{retry_after_from_headers, EpisodeNumber},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -844,7 +844,7 @@ impl CrunchyrollClient {
         url: &str,
         body: Option<Vec<u8>>,
         extra_headers: &[(&str, String)],
-    ) -> Result<(StatusCode, Vec<u8>)> {
+    ) -> Result<(StatusCode, Vec<u8>, Option<Duration>)> {
         let mut force_refresh = false;
         for attempt in 0..2 {
             let token = self.auth.token(force_refresh).await?;
@@ -868,10 +868,11 @@ impl CrunchyrollClient {
                 force_refresh = true;
                 continue;
             }
+            let retry_after = retry_after_from_headers(resp.headers());
             let bytes = resp.bytes().await.map_err(|e| {
                 CrdlError::Download(format!("Could not read response from {url}: {e}"))
             })?;
-            return Ok((status, bytes.to_vec()));
+            return Ok((status, bytes.to_vec(), retry_after));
         }
         Err(CrdlError::Auth(
             "Still HTTP 401 after renewing the token".into(),
@@ -884,9 +885,12 @@ impl CrunchyrollClient {
         query: &[(&str, &str)],
     ) -> Result<T> {
         let url = self.endpoint(path, query);
-        let (status, body) = self.send_authed(Method::GET, &url, None, &[]).await?;
+        let (status, body, retry_after) = self.send_authed(Method::GET, &url, None, &[]).await?;
         if status == StatusCode::TOO_MANY_REQUESTS {
-            return Err(CrdlError::RateLimited(format!("HTTP 429 for {path}")));
+            return Err(CrdlError::RateLimited(
+                format!("HTTP 429 for {path}"),
+                retry_after,
+            ));
         }
         if !status.is_success() {
             let snippet: String = String::from_utf8_lossy(&body)
@@ -1059,8 +1063,8 @@ impl CrunchyrollClient {
         let _guard = self.gate().lock().await;
         let path = format!("playback/v3/{content_id}/web/firefox/play");
         let url = self.endpoint(&path, &[]);
-        let (status, body) = self.send_authed(Method::GET, &url, None, &[]).await?;
-        self.parse_playback_response(status, &body, &url)
+        let (status, body, retry_after) = self.send_authed(Method::GET, &url, None, &[]).await?;
+        self.parse_playback_response(status, &body, &url, retry_after)
     }
 
     fn parse_playback_response(
@@ -1068,6 +1072,7 @@ impl CrunchyrollClient {
         status: StatusCode,
         body: &[u8],
         url: &str,
+        retry_after: Option<Duration>,
     ) -> Result<PlaybackResponse> {
         let text = String::from_utf8_lossy(body);
         let parsed = serde_json::from_str::<PlaybackResponse>(&text).ok();
@@ -1086,11 +1091,14 @@ impl CrunchyrollClient {
                 || message_indicates_rate_limit(&combined)
                 || playback.error.trim_start().starts_with("429")
             {
-                return Err(CrdlError::RateLimited(if combined.is_empty() {
-                    format!("HTTP {}", status.as_u16())
-                } else {
-                    combined
-                }));
+                return Err(CrdlError::RateLimited(
+                    if combined.is_empty() {
+                        format!("HTTP {}", status.as_u16())
+                    } else {
+                        combined
+                    },
+                    retry_after,
+                ));
             }
             if !status.is_success() {
                 let detail = if !combined.is_empty() {
@@ -1133,10 +1141,10 @@ impl CrunchyrollClient {
         }
 
         if status == StatusCode::TOO_MANY_REQUESTS {
-            return Err(CrdlError::RateLimited(format!(
-                "HTTP 429 during playback {}",
-                url
-            )));
+            return Err(CrdlError::RateLimited(
+                format!("HTTP 429 during playback {url}"),
+                retry_after,
+            ));
         }
         let snippet: String = text.trim().chars().take(300).collect();
         if !status.is_success() {
@@ -1157,7 +1165,7 @@ impl CrunchyrollClient {
         let _guard = self.gate().lock().await;
         let path = format!("playback/v1/token/{content_id}/{video_token}");
         let url = self.endpoint(&path, &[]);
-        let (status, body) = self.send_authed(Method::DELETE, &url, None, &[]).await?;
+        let (status, body, _) = self.send_authed(Method::DELETE, &url, None, &[]).await?;
         if status == StatusCode::NO_CONTENT || status == StatusCode::OK {
             return Ok(());
         }
@@ -1191,7 +1199,7 @@ impl CrunchyrollClient {
             ("Origin", STATIC_ORIGIN.to_string()),
             ("Referer", STATIC_REFERER.to_string()),
         ];
-        let (status, body) = self
+        let (status, body, retry_after) = self
             .send_authed(Method::POST, &url, Some(challenge.to_vec()), &headers)
             .await?;
         let text = String::from_utf8_lossy(&body);
@@ -1202,10 +1210,13 @@ impl CrunchyrollClient {
             ));
         }
         if status == StatusCode::TOO_MANY_REQUESTS || message_indicates_rate_limit(&text) {
-            return Err(CrdlError::RateLimited(format!(
-                "License request: {}",
-                text.trim().chars().take(300).collect::<String>()
-            )));
+            return Err(CrdlError::RateLimited(
+                format!(
+                    "License request: {}",
+                    text.trim().chars().take(300).collect::<String>()
+                ),
+                retry_after,
+            ));
         }
         if !status.is_success() {
             return Err(CrdlError::Widevine(format!(
@@ -1241,13 +1252,14 @@ impl CrunchyrollClient {
 
     /// Loads a manifest with a bearer token (the playback URLs require it).
     pub async fn get_manifest(&self, manifest_url: &str) -> Result<Vec<u8>> {
-        let (status, body) = self
+        let (status, body, retry_after) = self
             .send_authed(Method::GET, manifest_url, None, &[])
             .await?;
         if status == StatusCode::TOO_MANY_REQUESTS {
-            return Err(CrdlError::RateLimited(format!(
-                "HTTP 429 while loading manifest {manifest_url}"
-            )));
+            return Err(CrdlError::RateLimited(
+                format!("HTTP 429 while loading manifest {manifest_url}"),
+                retry_after,
+            ));
         }
         if !status.is_success() {
             let snippet: String = String::from_utf8_lossy(&body)
