@@ -2533,6 +2533,7 @@ struct ArchiveFontsRequest {
 struct ArchiveFontsResult {
     path: String,
     added: Vec<String>,
+    replaced: Vec<String>,
     missing_fonts: Vec<String>,
     error: Option<String>,
 }
@@ -2613,6 +2614,7 @@ async fn api_archive_fonts(
             results.push(ArchiveFontsResult {
                 path: shown,
                 added: Vec::new(),
+                replaced: Vec::new(),
                 missing_fonts: entry.missing_fonts,
                 error: Some("File is still being downloaded.".into()),
             });
@@ -2626,10 +2628,20 @@ async fn api_archive_fonts(
                         .await;
                 }
                 let mut msg = format!("Font repair: {shown}: ");
-                if report.added.is_empty() {
+                let mut changes = Vec::new();
+                if !report.added.is_empty() {
+                    changes.push(format!("added {}", report.added.join(", ")));
+                }
+                if !report.replaced.is_empty() {
+                    changes.push(format!(
+                        "updated {} to the new version",
+                        report.replaced.join(", ")
+                    ));
+                }
+                if changes.is_empty() {
                     msg.push_str("no new fonts found");
                 } else {
-                    msg.push_str(&format!("added {}", report.added.join(", ")));
+                    msg.push_str(&changes.join(", "));
                 }
                 if report.missing_fonts.is_empty() {
                     msg.push_str("; all fonts present.");
@@ -2648,6 +2660,7 @@ async fn api_archive_fonts(
                 results.push(ArchiveFontsResult {
                     path: shown,
                     added: report.added,
+                    replaced: report.replaced,
                     missing_fonts: report.missing_fonts,
                     error: None,
                 });
@@ -2659,6 +2672,7 @@ async fn api_archive_fonts(
                 results.push(ArchiveFontsResult {
                     path: shown,
                     added: Vec::new(),
+                    replaced: Vec::new(),
                     missing_fonts: entry.missing_fonts,
                     error: Some(e.to_string()),
                 });

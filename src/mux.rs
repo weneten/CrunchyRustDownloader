@@ -881,7 +881,7 @@ fn normalize_font_key(s: &str) -> String {
         .collect()
 }
 
-fn is_supported_font_file(path: &Path) -> bool {
+pub(crate) fn is_supported_font_file(path: &Path) -> bool {
     matches!(
         path.extension()
             .and_then(|e| e.to_str())
@@ -891,7 +891,7 @@ fn is_supported_font_file(path: &Path) -> bool {
     )
 }
 
-fn collect_font_files(search_dirs: &[PathBuf]) -> Vec<PathBuf> {
+pub(crate) fn collect_font_files(search_dirs: &[PathBuf]) -> Vec<PathBuf> {
     const MAX_DEPTH: usize = 5;
     let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
     let mut seen_files: HashSet<PathBuf> = HashSet::new();

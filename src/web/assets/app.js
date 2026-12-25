@@ -1797,9 +1797,11 @@
         toast('No episodes with missing fonts', 'info');
       } else {
         const added = results.reduce((n, r) => n + (r.added ? r.added.length : 0), 0);
+        const replaced = results.reduce((n, r) => n + (r.replaced ? r.replaced.length : 0), 0);
         const stillMissing = results.filter((r) => r.missing_fonts && r.missing_fonts.length).length;
         const failed = results.filter((r) => r.error).length;
         let msg = `Fonts checked in ${results.length} file(s): ${added} font file(s) added`;
+        if (replaced) msg += `, ${replaced} updated to a new version`;
         if (stillMissing) msg += `, ${stillMissing} still incomplete`;
         if (failed) msg += `, ${failed} failed (see Logs)`;
         toast(msg, failed ? 'error' : (stillMissing ? 'info' : 'success'), 6000);
@@ -2267,6 +2269,11 @@
         populateSettingsForm(state.config);
       }
       toast(`Uploaded ${file.name} -> ${res.path || 'saved'}`, 'success');
+      // A new font (version) can also fix episodes that are already finished.
+      if (kind === 'attachment' && /\.(ttf|otf|ttc)$/i.test(file.name)
+          && window.confirm(`${file.name} uploaded.\n\nUpdate the fonts of finished episodes in the Library now? Episodes that need this font get it added, or swapped if they contain an older version. Nothing is downloaded again.`)) {
+        retryFonts({ all: true }, null);
+      }
     } catch (err) {
       toast(`Upload failed: ${err.message}`, 'error');
     } finally {

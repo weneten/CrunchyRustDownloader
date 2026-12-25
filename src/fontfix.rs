@@ -10,7 +10,7 @@
 //!    the original file atomically.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::OsString,
     path::{Path, PathBuf},
     time::Duration,
@@ -34,6 +34,9 @@ use crate::{
 pub struct FontRepairReport {
     /// File names of the fonts that were newly attached.
     pub added: Vec<String>,
+    /// File names of embedded fonts that were swapped for a different local
+    /// version (e.g. a newly uploaded, complete font file).
+    pub replaced: Vec<String>,
     /// Fonts that are still not available as the original (see
     /// [`fonts::not_original`]).
     pub missing_fonts: Vec<String>,
@@ -59,6 +62,8 @@ struct MkvStreams {
     attachment_count: usize,
     /// Absolute stream indices of the attachment streams.
     attachment_streams: Vec<u64>,
+    /// Stored file name per attachment stream index.
+    attachment_files: HashMap<u64, String>,
 }
 
 fn parse_streams(probe: &Value) -> MkvStreams {
@@ -87,6 +92,9 @@ fn parse_streams(probe: &Value) -> MkvStreams {
                     .unwrap_or_default();
                 if !filename.is_empty() {
                     out.attachment_names.insert(filename.to_lowercase());
+                    if let Some(index) = stream["index"].as_u64() {
+                        out.attachment_files.insert(index, filename.to_string());
+                    }
                 }
             }
             _ => {}
@@ -171,6 +179,86 @@ fn not_original(names: &[String], faces: &[FaceRequest], available: &[SfntFace])
     out
 }
 
+/// A font attached to the MKV, dumped to a temporary file.
+struct EmbeddedFont {
+    index: u64,
+    name: String,
+    path: PathBuf,
+    faces: Vec<SfntFace>,
+}
+
+/// The font files the user provides: configured attachments and every font in
+/// the font folders (including the folders of uploaded attachments).
+fn user_font_files(config: &Config) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = config
+        .attachment_paths()
+        .into_iter()
+        .filter(|p| mux::is_supported_font_file(p) && p.is_file())
+        .collect();
+    let mut dirs = font_search_dirs(&config.font_dir_paths(), &config.attachment_paths());
+    let cache = fonts::font_cache_dir();
+    if !dirs.contains(&cache) {
+        dirs.push(cache);
+    }
+    for file in mux::collect_font_files(&dirs) {
+        if !files.contains(&file) {
+            files.push(file);
+        }
+    }
+    files
+}
+
+fn same_face(a: &SfntFace, b: &SfntFace) -> bool {
+    a.bold == b.bold && a.italic == b.italic && !a.families.is_disjoint(&b.families)
+}
+
+/// Embedded fonts for which a different local file exists: same file name, or
+/// the same face (family, weight, italic) as a single-face embedded font.
+/// Returns `(embedded stream index, embedded name, replacement file)`.
+fn find_replacements(embedded: &[EmbeddedFont], local: &[PathBuf]) -> Vec<(u64, String, PathBuf)> {
+    let local: Vec<(PathBuf, Vec<SfntFace>)> = local
+        .iter()
+        .map(|p| (p.clone(), read_sfnt_faces(p)))
+        .filter(|(_, faces)| !faces.is_empty())
+        .collect();
+    let mut used: HashSet<PathBuf> = HashSet::new();
+    let mut out = Vec::new();
+    for font in embedded.iter().filter(|f| !f.faces.is_empty()) {
+        let by_name = local.iter().find(|(p, _)| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(&font.name))
+        });
+        let candidate = by_name.or_else(|| {
+            if font.faces.len() != 1 {
+                return None;
+            }
+            local
+                .iter()
+                .find(|(_, faces)| faces.len() == 1 && same_face(&faces[0], &font.faces[0]))
+        });
+        let Some((path, _)) = candidate else { continue };
+        if used.contains(path) {
+            continue;
+        }
+        let (Ok(new), Ok(old)) = (std::fs::read(path), std::fs::read(&font.path)) else {
+            continue;
+        };
+        if new == old {
+            continue;
+        }
+        // Already embedded under another attachment? Then nothing to swap.
+        if embedded
+            .iter()
+            .any(|e| std::fs::read(&e.path).is_ok_and(|b| b == new))
+        {
+            continue;
+        }
+        used.insert(path.clone());
+        out.push((font.index, font.name.clone(), path.clone()));
+    }
+    out
+}
+
 /// Folders searched for fonts: configured font folders plus the folders of
 /// manual attachments (Settings -> MKV Attachments uploads).
 pub fn font_search_dirs(font_dirs: &[PathBuf], attachments: &[PathBuf]) -> Vec<PathBuf> {
@@ -220,7 +308,7 @@ pub async fn repair_fonts(config: &Config, mkv: &Path) -> Result<FontRepairRepor
 
     let mut requested = Vec::new();
     let mut faces = Vec::new();
-    let mut embedded: Vec<SfntFace> = Vec::new();
+    let mut embedded_fonts: Vec<EmbeddedFont> = Vec::new();
     let mut entries = tokio::fs::read_dir(&tmp.0).await?;
     while let Some(entry) = entries.next_entry().await? {
         let path = entry.path();
@@ -229,9 +317,45 @@ pub async fn repair_fonts(config: &Config, mkv: &Path) -> Result<FontRepairRepor
             let bytes = tokio::fs::read(&path).await?;
             requested.extend(mux::extract_ass_fonts(&bytes));
             faces.extend(extract_ass_font_faces(&bytes));
-        } else {
-            embedded.extend(read_sfnt_faces(&path));
+        } else if let Some(index) = name
+            .strip_prefix("crdl-att-")
+            .and_then(|n| n.strip_suffix(".bin"))
+            .and_then(|n| n.parse::<u64>().ok())
+        {
+            embedded_fonts.push(EmbeddedFont {
+                index,
+                name: streams
+                    .attachment_files
+                    .get(&index)
+                    .cloned()
+                    .unwrap_or_default(),
+                faces: read_sfnt_faces(&path),
+                path,
+            });
         }
+    }
+
+    // Embedded fonts that have a different (e.g. newly uploaded) version.
+    let local_files = user_font_files(config);
+    let replacements = {
+        let taken = std::mem::take(&mut embedded_fonts);
+        let (embedded_back, replacements) = tokio::task::spawn_blocking(move || {
+            let r = find_replacements(&taken, &local_files);
+            (taken, r)
+        })
+        .await
+        .map_err(|e| CrdlError::other(format!("font scan: {e}")))?;
+        embedded_fonts = embedded_back;
+        replacements
+    };
+    let replaced_indices: HashSet<u64> = replacements.iter().map(|(i, _, _)| *i).collect();
+    let mut embedded: Vec<SfntFace> = embedded_fonts
+        .iter()
+        .filter(|f| !replaced_indices.contains(&f.index))
+        .flat_map(|f| f.faces.iter().cloned())
+        .collect();
+    for (_, _, path) in &replacements {
+        embedded.extend(read_sfnt_faces(path));
     }
 
     // 2. Resolve fonts and faces that the embedded fonts do not cover.
@@ -245,7 +369,7 @@ pub async fn repair_fonts(config: &Config, mkv: &Path) -> Result<FontRepairRepor
             wanted.push(gap.request.family.clone());
         }
     }
-    if wanted.is_empty() {
+    if wanted.is_empty() && replacements.is_empty() {
         return Ok(FontRepairReport::default());
     }
     let wanted_faces: Vec<FaceRequest> = faces
@@ -253,26 +377,35 @@ pub async fn repair_fonts(config: &Config, mkv: &Path) -> Result<FontRepairRepor
         .filter(|f| wanted.iter().any(|n| font_key(n) == font_key(&f.family)))
         .cloned()
         .collect();
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| CrdlError::other(format!("HTTP client: {e}")))?;
-    let search_dirs = font_search_dirs(&config.font_dir_paths(), &config.attachment_paths());
-    let res = fonts::resolve_ass_fonts(
-        &http,
-        &config.api_base_url,
-        &wanted,
-        &wanted_faces,
-        &search_dirs,
-        &fonts::font_cache_dir(),
-    )
-    .await;
+    let attached = if wanted.is_empty() {
+        Vec::new()
+    } else {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| CrdlError::other(format!("HTTP client: {e}")))?;
+        let search_dirs = font_search_dirs(&config.font_dir_paths(), &config.attachment_paths());
+        fonts::resolve_ass_fonts(
+            &http,
+            &config.api_base_url,
+            &wanted,
+            &wanted_faces,
+            &search_dirs,
+            &fonts::font_cache_dir(),
+        )
+        .await
+        .attached
+    };
 
     // Fonts only count as new if no attachment of that name exists already
     // (e.g. a look-alike attached during the download).
     let mut seen_names = streams.attachment_names.clone();
-    let new_files: Vec<PathBuf> = res
-        .attached
+    for (_, _, path) in &replacements {
+        if let Some(n) = path.file_name() {
+            seen_names.insert(n.to_string_lossy().to_lowercase());
+        }
+    }
+    let new_files: Vec<PathBuf> = attached
         .into_iter()
         .filter(|path| {
             path.file_name()
@@ -288,10 +421,10 @@ pub async fn repair_fonts(config: &Config, mkv: &Path) -> Result<FontRepairRepor
     }
     let missing_fonts = not_original(&requested, &faces, &available);
 
-    if new_files.is_empty() {
+    if new_files.is_empty() && replacements.is_empty() {
         return Ok(FontRepairReport {
-            added: Vec::new(),
             missing_fonts,
+            ..Default::default()
         });
     }
 
@@ -304,12 +437,30 @@ pub async fn repair_fonts(config: &Config, mkv: &Path) -> Result<FontRepairRepor
         .map(OsString::from)
         .collect();
     args.push(mkv.clone().into_os_string());
-    for part in ["-map", "0", "-c", "copy"] {
+    for part in ["-map", "0"] {
         args.push(part.into());
     }
+    for (index, _, _) in &replacements {
+        args.push("-map".into());
+        args.push(format!("-0:{index}").into());
+    }
+    for part in ["-c", "copy"] {
+        args.push(part.into());
+    }
+    let base = streams.attachment_count - replacements.len();
+    let mut replaced = Vec::new();
+    let files: Vec<&PathBuf> = replacements
+        .iter()
+        .map(|(_, name, path)| {
+            replaced.push(name.clone());
+            path
+        })
+        .chain(new_files.iter())
+        .collect();
     let mut added = Vec::new();
-    for (i, font) in new_files.iter().enumerate() {
-        let idx = streams.attachment_count + i;
+    for (i, font) in files.iter().enumerate() {
+        let font: &PathBuf = font;
+        let idx = base + i;
         let name = font
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -320,7 +471,9 @@ pub async fn repair_fonts(config: &Config, mkv: &Path) -> Result<FontRepairRepor
         args.push(format!("mimetype={}", mux::attachment_mimetype(font)).into());
         args.push(format!("-metadata:s:t:{idx}").into());
         args.push(format!("filename={name}").into());
-        added.push(name);
+        if i >= replacements.len() {
+            added.push(name);
+        }
     }
     for part in ["-max_muxing_queue_size", "4096", "-f", "matroska"] {
         args.push(part.into());
@@ -348,6 +501,7 @@ pub async fn repair_fonts(config: &Config, mkv: &Path) -> Result<FontRepairRepor
 
     Ok(FontRepairReport {
         added,
+        replaced,
         missing_fonts,
     })
 }
@@ -549,6 +703,45 @@ Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,regular {\\b1}bold\n";
                 "adobearabic-regular.otf".to_string()
             ]
         );
+        // A new version of the embedded Bold file shows up (same file name,
+        // different content, e.g. the complete desktop font): it is swapped.
+        let new_bold = synthetic_face_font("Adobe Arabic", "Adobe Arabic Bold v2", 700, 1 << 5);
+        std::fs::write(fonts_dir.join("AdobeArabic-Bold.otf"), &new_bold).unwrap();
+        let report = repair_fonts(&config, &mkv).await.unwrap();
+        assert!(report.added.is_empty());
+        assert_eq!(report.replaced, vec!["AdobeArabic-Bold.otf".to_string()]);
+        assert!(report.missing_fonts.is_empty());
+        assert_eq!(
+            ffprobe_attachments(&mkv).await,
+            vec![
+                "adobearabic-bold.otf".to_string(),
+                "adobearabic-regular.otf".to_string()
+            ],
+            "no duplicate attachment"
+        );
+        let dump = dir.path().join("dump");
+        std::fs::create_dir_all(&dump).unwrap();
+        let status = tokio::process::Command::new("ffmpeg")
+            .current_dir(&dump)
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-dump_attachment:m:filename:AdobeArabic-Bold.otf",
+                "b.otf",
+                "-i",
+            ])
+            .arg(&mkv)
+            .args(["-f", "null", "-"])
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(std::fs::read(dump.join("b.otf")).unwrap(), new_bold);
+
+        // Running again changes nothing.
+        let report = repair_fonts(&config, &mkv).await.unwrap();
+        assert!(report.added.is_empty() && report.replaced.is_empty());
     }
 
     #[test]
