@@ -534,17 +534,17 @@ impl WebJob {
     pub fn display_title(&self) -> String {
         let ep = &self.episode;
         let code = if ep.season_number > 0 || !ep.episode_number.is_zero() {
-            format!("S{}E{:02}", ep.season_number.max(0), ep.episode_number)
+            format!("S{:02}E{:02}", ep.season_number.max(0), ep.episode_number)
         } else {
             String::new()
         };
         let series = ep.series_title.trim();
         let title = ep.title.trim();
         match (series.is_empty(), code.is_empty(), title.is_empty()) {
-            (false, false, false) => format!("{series} — {code} {title}"),
-            (false, false, true) => format!("{series} — {code}"),
-            (false, true, false) => format!("{series} — {title}"),
-            (true, false, false) => format!("{code} — {title}"),
+            (false, false, false) => format!("{series} - {code} - {title}"),
+            (false, false, true) => format!("{series} - {code}"),
+            (false, true, false) => format!("{series} - {title}"),
+            (true, false, false) => format!("{code} - {title}"),
             (true, false, true) => code,
             (true, true, false) => title.to_string(),
             (false, true, true) => series.to_string(),
@@ -1502,6 +1502,18 @@ mod tests {
             error: None,
             missing_fonts: Vec::new(),
         }
+    }
+
+    #[test]
+    fn display_title_matches_the_file_name_style() {
+        let mut job = job();
+        job.episode.series_title = "Solo Leveling".into();
+        job.episode.season_number = 1;
+        job.episode.episode_number = "6".parse().unwrap();
+        job.episode.title = "The Real Hunt Begins".into();
+        assert_eq!(job.display_title(), "Solo Leveling - S01E06 - The Real Hunt Begins");
+        job.episode.title.clear();
+        assert_eq!(job.display_title(), "Solo Leveling - S01E06");
     }
 
     #[test]
