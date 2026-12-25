@@ -53,6 +53,8 @@ struct MkvStreams {
     attachment_names: HashSet<String>,
     /// Number of attachment streams (fonts, cover art, ...).
     attachment_count: usize,
+    /// Absolute stream indices of the attachment streams.
+    attachment_streams: Vec<u64>,
 }
 
 fn parse_streams(probe: &Value) -> MkvStreams {
@@ -68,6 +70,9 @@ fn parse_streams(probe: &Value) -> MkvStreams {
             }
             "attachment" => {
                 out.attachment_count += 1;
+                if let Some(index) = stream["index"].as_u64() {
+                    out.attachment_streams.push(index);
+                }
                 let filename = stream["tags"]
                     .as_object()
                     .and_then(|tags| {
@@ -179,10 +184,16 @@ pub async fn repair_fonts(config: &Config, mkv: &Path) -> Result<FontRepairRepor
     // 1. Extract subtitles and attached fonts in a single pass.
     let tmp = TempDir(std::env::temp_dir().join(format!("crdl-fontfix-{}", uuid::Uuid::new_v4())));
     tokio::fs::create_dir_all(&tmp.0).await?;
-    let mut args: Vec<OsString> = ["-v", "error", "-nostdin", "-y", "-dump_attachment:t", ""]
+    // Each attachment gets its own safe name: FFmpeg refuses to dump under
+    // the stored file name if it contains e.g. spaces ("Filename ... is unsafe").
+    let mut args: Vec<OsString> = ["-v", "error", "-nostdin", "-y"]
         .iter()
         .map(OsString::from)
         .collect();
+    for index in &streams.attachment_streams {
+        args.push(format!("-dump_attachment:{index}").into());
+        args.push(format!("crdl-att-{index}.bin").into());
+    }
     args.push("-i".into());
     args.push(mkv.clone().into_os_string());
     for index in &streams.ass_streams {
@@ -336,7 +347,7 @@ mod tests {
         let fonts_dir = dir.path().join("fonts");
         std::fs::create_dir_all(&fonts_dir).unwrap();
         std::fs::write(
-            fonts_dir.join("CrdlTestFont.ttf"),
+            fonts_dir.join("Crdl Test Font_0.ttf"),
             crate::fonts::tests::synthetic_ttf("CrdlTestFont"),
         )
         .unwrap();
@@ -377,11 +388,11 @@ Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\\fnCrdlNowhereFont}Hello\n";
         };
 
         let report = repair_fonts(&config, &mkv).await.unwrap();
-        assert_eq!(report.added, vec!["CrdlTestFont.ttf".to_string()]);
+        assert_eq!(report.added, vec!["Crdl Test Font_0.ttf".to_string()]);
         assert_eq!(report.missing_fonts, vec!["CrdlNowhereFont".to_string()]);
         assert_eq!(
             ffprobe_attachments(&mkv).await,
-            vec!["crdltestfont.ttf".to_string()]
+            vec!["crdl test font_0.ttf".to_string()]
         );
 
         // Video and subtitle stream are still there, no temp files left.
@@ -432,6 +443,7 @@ Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\\fnCrdlNowhereFont}Hello\n";
         let streams = parse_streams(&probe);
         assert_eq!(streams.ass_streams, vec![2, 4]);
         assert_eq!(streams.attachment_count, 2);
+        assert_eq!(streams.attachment_streams, vec![5, 6]);
         assert!(streams.attachment_names.contains("arial.ttf"));
         assert!(streams.attachment_names.contains("cover.jpg"));
     }
