@@ -1765,11 +1765,13 @@ impl DownloadEngine {
         let mut missing_fonts: Vec<String> = Vec::new();
         if self.opts.auto_fonts {
             let mut all_font_names: Vec<String> = Vec::new();
+            let mut all_faces: Vec<crate::fontfaces::FaceRequest> = Vec::new();
             for sub in &sub_inputs {
                 if sub.format.eq_ignore_ascii_case("ass") {
                     match tokio::fs::read(&sub.path).await {
                         Ok(bytes) => {
                             all_font_names.extend(mux::extract_ass_fonts(&bytes));
+                            all_faces.extend(crate::fontfaces::extract_ass_font_faces(&bytes));
                         }
                         Err(e) => {
                             self.log(format!(
@@ -1789,6 +1791,7 @@ impl DownloadEngine {
                     self.client.http(),
                     self.client.base_url(),
                     &all_font_names,
+                    &all_faces,
                     &search_dirs,
                     &cache_dir,
                 )
@@ -1827,6 +1830,27 @@ impl DownloadEngine {
                         "Warning: {label}: ASS font(s) could not be found locally or downloaded: {}. Place .ttf/.otf files in {} or upload them under Settings -> MKV Attachments, then use \"Retry fonts\" in the Library to add them without downloading again.",
                         res.missing.join(", "),
                         cache_dir.display()
+                    ));
+                }
+                let describe = |kind: crate::fontfaces::GapKind| -> Vec<String> {
+                    res.face_gaps
+                        .iter()
+                        .filter(|g| g.kind == kind)
+                        .map(|g| g.request.to_string())
+                        .collect()
+                };
+                let wrong_weight = describe(crate::fontfaces::GapKind::WrongWeight);
+                if !wrong_weight.is_empty() {
+                    self.log(format!(
+                        "Warning: {label}: font face(s) missing: {}. Only heavier faces of these families are available, so this text would be shown too bold. Add the missing face files, then use \"Retry fonts\" in the Library.",
+                        wrong_weight.join(", ")
+                    ));
+                }
+                let synthesized = describe(crate::fontfaces::GapKind::Synthesized);
+                if !synthesized.is_empty() {
+                    self.log(format!(
+                        "{label}: no exact font file for {}; players will synthesise bold/italic from the available face.",
+                        synthesized.join(", ")
                     ));
                 }
                 missing_fonts = fonts::not_original(&res);

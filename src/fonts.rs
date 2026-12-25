@@ -20,9 +20,36 @@ use reqwest::{header, Client};
 
 use crate::{
     config::{default_config_path, DEFAULT_API_BASE},
+    fontfaces::{face_gaps, read_sfnt_faces, FaceGap, FaceRequest, GapKind, SfntFace},
     mux,
     util::sanitize_component,
 };
+
+/// Faces of the given font files (blocking file reads).
+fn faces_of(paths: &[PathBuf]) -> Vec<SfntFace> {
+    paths.iter().flat_map(|p| read_sfnt_faces(p)).collect()
+}
+
+/// Face gaps of `requests` against `paths`, without families listed in
+/// `skip_families` (missing or substituted families are reported elsewhere).
+async fn gaps_for(
+    requests: &[FaceRequest],
+    paths: &[PathBuf],
+    skip_families: &HashSet<String>,
+) -> Vec<FaceGap> {
+    let requests: Vec<FaceRequest> = requests
+        .iter()
+        .filter(|r| !skip_families.contains(&crate::fontfaces::font_key(&r.family)))
+        .cloned()
+        .collect();
+    let paths = paths.to_vec();
+    tokio::task::spawn_blocking(move || face_gaps(&requests, &faces_of(&paths)))
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|g| g.kind != GapKind::Missing)
+        .collect()
+}
 
 pub const CRUNCHYROLL_FONTS_BASE: &str =
     "https://static.crunchyroll.com/vilos-v2/web/vilos/assets/libass-fonts";
@@ -41,6 +68,9 @@ pub struct FontResolution {
     pub fallbacks: Vec<(String, String)>,
     /// Fonts that could not be found locally, downloaded, or substituted.
     pub missing: Vec<String>,
+    /// Faces (regular/bold/italic) the subtitles use that no attached file
+    /// provides exactly, for families that are otherwise available.
+    pub face_gaps: Vec<FaceGap>,
 }
 
 /// Requested fonts that are not available as the original: missing entirely or
@@ -51,6 +81,12 @@ pub fn not_original(res: &FontResolution) -> Vec<String> {
         .iter()
         .cloned()
         .chain(res.fallbacks.iter().map(|(requested, _)| requested.clone()))
+        .chain(
+            res.face_gaps
+                .iter()
+                .filter(|g| g.kind == GapKind::WrongWeight)
+                .map(|g| g.request.to_string()),
+        )
         .collect();
     names.sort_by_key(|n| n.to_lowercase());
     names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
@@ -256,26 +292,58 @@ pub fn strip_font_style_suffix(font_name: &str) -> Option<&str> {
 ///    `api_base_url` during tests) and caches them in `cache_dir`.
 /// 3. Falls back to Google Fonts CSS2 (production only) for open-source fonts.
 /// 4. Falls back to locally installed metric-compatible families.
+///
+/// `faces` are the faces the subtitle text is rendered with (see
+/// [`crate::fontfaces::extract_ass_font_faces`]). A family that is available
+/// locally but lacks a used face is looked up online as well, and remaining
+/// gaps are reported in [`FontResolution::face_gaps`].
 pub async fn resolve_ass_fonts(
     http: &Client,
     api_base_url: &str,
     font_names: &[String],
+    faces: &[FaceRequest],
     extra_dirs: &[PathBuf],
     cache_dir: &Path,
 ) -> FontResolution {
+    let mut font_names = font_names.to_vec();
+    for face in faces {
+        if !font_names
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(&face.family))
+        {
+            font_names.push(face.family.clone());
+        }
+    }
     let mut search_dirs = extra_dirs.to_vec();
     if !search_dirs.contains(&cache_dir.to_path_buf()) {
         search_dirs.push(cache_dir.to_path_buf());
     }
 
-    let names_owned = font_names.to_vec();
+    let names_owned = font_names.clone();
     let dirs_for_scan = search_dirs.clone();
     let (mut attached, missing_local) =
         tokio::task::spawn_blocking(move || mux::discover_font_files(&names_owned, &dirs_for_scan))
             .await
             .unwrap_or_default();
 
-    if missing_local.is_empty() {
+    // Families found locally, but without a face the subtitles use: try to
+    // get the complete family online, too.
+    let missing_keys: HashSet<String> = missing_local
+        .iter()
+        .map(|n| crate::fontfaces::font_key(n))
+        .collect();
+    let local_gaps = gaps_for(faces, &attached, &missing_keys).await;
+    let mut incomplete: Vec<String> = Vec::new();
+    for gap in &local_gaps {
+        if !incomplete
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(&gap.request.family))
+        {
+            incomplete.push(gap.request.family.clone());
+        }
+    }
+
+    if missing_local.is_empty() && incomplete.is_empty() {
         return FontResolution {
             attached,
             ..Default::default()
@@ -296,23 +364,32 @@ pub async fn resolve_ass_fonts(
     let mut still_missing = Vec::new();
 
     // Stage 2: download missing fonts in bounded parallel batches and cache them.
-    let fetch_results: Vec<(String, Vec<PathBuf>)> = stream::iter(missing_local)
-        .map(|font_name| {
-            let http = http.clone();
-            let cr_cdn_base = cr_cdn_base.clone();
-            let cache_dir = cache_dir.to_path_buf();
-            async move {
-                let mut paths =
-                    fetch_from_crunchyroll_cdn(&http, &cr_cdn_base, &font_name, &cache_dir).await;
-                if paths.is_empty() && is_prod {
-                    paths = fetch_from_google_fonts(&http, &font_name, &cache_dir).await;
-                }
-                (font_name, paths)
+    let incomplete_keys: HashSet<String> = incomplete
+        .iter()
+        .map(|n| crate::fontfaces::font_key(n))
+        .collect();
+    let fetch_results: Vec<(String, Vec<PathBuf>)> = stream::iter(
+        missing_local
+            .into_iter()
+            .chain(incomplete.iter().cloned())
+            .collect::<Vec<_>>(),
+    )
+    .map(|font_name| {
+        let http = http.clone();
+        let cr_cdn_base = cr_cdn_base.clone();
+        let cache_dir = cache_dir.to_path_buf();
+        async move {
+            let mut paths =
+                fetch_from_crunchyroll_cdn(&http, &cr_cdn_base, &font_name, &cache_dir).await;
+            if paths.is_empty() && is_prod {
+                paths = fetch_from_google_fonts(&http, &font_name, &cache_dir).await;
             }
-        })
-        .buffer_unordered(4)
-        .collect()
-        .await;
+            (font_name, paths)
+        }
+    })
+    .buffer_unordered(4)
+    .collect()
+    .await;
 
     let mut seen_paths: HashSet<PathBuf> = attached
         .iter()
@@ -320,8 +397,12 @@ pub async fn resolve_ass_fonts(
         .collect();
 
     for (font_name, paths) in fetch_results {
+        let was_incomplete = incomplete_keys.contains(&crate::fontfaces::font_key(&font_name));
         if paths.is_empty() {
-            still_missing.push(font_name);
+            // A family that exists locally is not missing, just incomplete.
+            if !was_incomplete {
+                still_missing.push(font_name);
+            }
         } else {
             downloaded.push(font_name);
             for path in paths {
@@ -374,11 +455,19 @@ pub async fn resolve_ass_fonts(
         }
     }
 
+    let skip: HashSet<String> = final_missing
+        .iter()
+        .chain(fallbacks.iter().map(|(requested, _)| requested))
+        .map(|n| crate::fontfaces::font_key(n))
+        .collect();
+    let face_gaps = gaps_for(faces, &attached, &skip).await;
+
     FontResolution {
         attached,
         downloaded,
         fallbacks,
         missing: final_missing,
+        face_gaps,
     }
 }
 
@@ -671,6 +760,7 @@ pub(crate) mod tests {
             &base_url,
             &["Trebuchet MS".into(), "NonExistentAnimeFontXYZ".into()],
             &[],
+            &[],
             &cache,
         )
         .await;
@@ -695,6 +785,42 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn reports_family_with_only_a_bold_file_as_too_bold() {
+        use crate::fontfaces::{tests::synthetic_face_font, FaceRequest};
+        let dir = tempfile::tempdir().unwrap();
+        let fonts_dir = dir.path().join("fonts");
+        fs::create_dir_all(&fonts_dir).unwrap();
+        fs::write(
+            fonts_dir.join("AdobeArabic-Bold.otf"),
+            synthetic_face_font("Adobe Arabic", "Adobe Arabic Bold", 700, 1 << 5),
+        )
+        .unwrap();
+        let faces = vec![
+            FaceRequest::regular("adobe arabic"),
+            FaceRequest {
+                family: "adobe arabic".into(),
+                bold: true,
+                italic: false,
+            },
+        ];
+        // Not production: the online lookup for the missing face fails.
+        let res = resolve_ass_fonts(
+            &Client::new(),
+            "http://127.0.0.1:1",
+            &["adobe arabic".into()],
+            &faces,
+            &[fonts_dir],
+            &dir.path().join("cache"),
+        )
+        .await;
+        assert_eq!(res.attached.len(), 1, "the Bold file is still attached");
+        assert!(res.missing.is_empty(), "the family itself is present");
+        assert_eq!(res.face_gaps.len(), 1);
+        assert_eq!(res.face_gaps[0].kind, GapKind::WrongWeight);
+        assert_eq!(not_original(&res), vec!["adobe arabic (Regular)"]);
+    }
+
+    #[tokio::test]
     async fn uses_metric_compatible_local_fallback_when_offline() {
         let dir = tempfile::tempdir().unwrap();
         let custom_dir = dir.path().join("custom");
@@ -709,6 +835,7 @@ pub(crate) mod tests {
             &http,
             "http://127.0.0.1:1",
             &["Calibri".into()],
+            &[],
             &[custom_dir],
             &cache_dir,
         )

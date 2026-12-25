@@ -6,6 +6,7 @@ pub mod config;
 pub mod decrypt;
 pub mod download;
 pub mod error;
+pub mod fontfaces;
 pub mod fontfix;
 pub mod fonts;
 pub mod manifest;

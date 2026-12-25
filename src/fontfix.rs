@@ -22,6 +22,10 @@ use crate::{
     archive::resolve_ffprobe,
     config::Config,
     error::{CrdlError, Result},
+    fontfaces::{
+        extract_ass_font_faces, face_gaps, font_key, read_sfnt_faces, FaceRequest, GapKind,
+        SfntFace,
+    },
     fonts, mux,
 };
 
@@ -134,27 +138,37 @@ async fn run_ffmpeg(ffmpeg: &Path, cwd: Option<&Path>, args: &[OsString]) -> Res
     Err(CrdlError::Mux(format!("FFmpeg failed: {tail}")))
 }
 
-/// Normalised font name, matching how [`mux::discover_font_files`] compares.
-fn font_key(name: &str) -> String {
-    name.trim()
-        .trim_start_matches('@')
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
-        .flat_map(|c| c.to_lowercase())
-        .collect()
-}
-
-/// Requested fonts that none of the embedded font names covers.
-fn uncovered_fonts(requested: &[String], embedded_names: &HashSet<String>) -> Vec<String> {
+/// Requested font names that no available face carries as family or full name.
+fn uncovered_names(requested: &[String], available: &[SfntFace]) -> Vec<String> {
     let mut seen = HashSet::new();
     requested
         .iter()
         .filter(|name| {
             let key = font_key(name);
-            !key.is_empty() && seen.insert(key.clone()) && !embedded_names.contains(&key)
+            !key.is_empty()
+                && seen.insert(key.clone())
+                && !available
+                    .iter()
+                    .any(|f| f.families.contains(&key) || f.full_names.contains(&key))
         })
         .cloned()
         .collect()
+}
+
+/// Fonts that are not available as the original: missing names and faces that
+/// would render too bold. Sorted, without duplicates.
+fn not_original(names: &[String], faces: &[FaceRequest], available: &[SfntFace]) -> Vec<String> {
+    let mut out = uncovered_names(names, available);
+    for gap in face_gaps(faces, available) {
+        match gap.kind {
+            GapKind::Missing => out.push(gap.request.family.clone()),
+            GapKind::WrongWeight => out.push(gap.request.to_string()),
+            GapKind::Synthesized => {}
+        }
+    }
+    out.sort_by_key(|n| n.to_lowercase());
+    out.dedup_by(|a, b| font_key(a) == font_key(b));
+    out
 }
 
 /// Folders searched for fonts: configured font folders plus the folders of
@@ -205,25 +219,40 @@ pub async fn repair_fonts(config: &Config, mkv: &Path) -> Result<FontRepairRepor
     run_ffmpeg(&ffmpeg, Some(&tmp.0), &args).await?;
 
     let mut requested = Vec::new();
-    let mut embedded_names = HashSet::new();
+    let mut faces = Vec::new();
+    let mut embedded: Vec<SfntFace> = Vec::new();
     let mut entries = tokio::fs::read_dir(&tmp.0).await?;
     while let Some(entry) = entries.next_entry().await? {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with("crdl-sub-") && name.ends_with(".ass") {
-            requested.extend(mux::extract_ass_fonts(&tokio::fs::read(&path).await?));
+            let bytes = tokio::fs::read(&path).await?;
+            requested.extend(mux::extract_ass_fonts(&bytes));
+            faces.extend(extract_ass_font_faces(&bytes));
         } else {
-            for font_name in mux::read_sfnt_font_names(&path) {
-                embedded_names.insert(font_key(&font_name));
-            }
+            embedded.extend(read_sfnt_faces(&path));
         }
     }
 
-    // 2. Resolve the fonts that are not covered yet.
-    let wanted = uncovered_fonts(&requested, &embedded_names);
+    // 2. Resolve fonts and faces that the embedded fonts do not cover.
+    let face_gaps_now = face_gaps(&faces, &embedded);
+    let mut wanted = uncovered_names(&requested, &embedded);
+    for gap in &face_gaps_now {
+        if !wanted
+            .iter()
+            .any(|n| font_key(n) == font_key(&gap.request.family))
+        {
+            wanted.push(gap.request.family.clone());
+        }
+    }
     if wanted.is_empty() {
         return Ok(FontRepairReport::default());
     }
+    let wanted_faces: Vec<FaceRequest> = faces
+        .iter()
+        .filter(|f| wanted.iter().any(|n| font_key(n) == font_key(&f.family)))
+        .cloned()
+        .collect();
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
@@ -233,11 +262,11 @@ pub async fn repair_fonts(config: &Config, mkv: &Path) -> Result<FontRepairRepor
         &http,
         &config.api_base_url,
         &wanted,
+        &wanted_faces,
         &search_dirs,
         &fonts::font_cache_dir(),
     )
     .await;
-    let missing_fonts = fonts::not_original(&res);
 
     // Fonts only count as new if no attachment of that name exists already
     // (e.g. a look-alike attached during the download).
@@ -251,6 +280,14 @@ pub async fn repair_fonts(config: &Config, mkv: &Path) -> Result<FontRepairRepor
                 .unwrap_or(false)
         })
         .collect();
+
+    // What is still not original once the new files are in the MKV.
+    let mut available = embedded;
+    for file in &new_files {
+        available.extend(read_sfnt_faces(file));
+    }
+    let missing_fonts = not_original(&requested, &faces, &available);
+
     if new_files.is_empty() {
         return Ok(FontRepairReport {
             added: Vec::new(),
@@ -427,6 +464,93 @@ Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\\fnCrdlNowhereFont}Hello\n";
         assert_eq!(again.missing_fonts, vec!["CrdlNowhereFont".to_string()]);
     }
 
+    #[tokio::test]
+    async fn retry_adds_the_regular_face_when_only_bold_is_embedded() {
+        use crate::fontfaces::tests::synthetic_face_font;
+        let dir = tempfile::tempdir().unwrap();
+        let bold = dir.path().join("AdobeArabic-Bold.otf");
+        std::fs::write(
+            &bold,
+            synthetic_face_font("Adobe Arabic", "Adobe Arabic Bold", 700, 1 << 5),
+        )
+        .unwrap();
+        let ass = "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\n\
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+Style: Default,adobe arabic,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n\n\
+[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,regular {\\b1}bold\n";
+        let ass_path = dir.path().join("sub.ass");
+        std::fs::write(&ass_path, ass).unwrap();
+        let mkv = dir.path().join("episode.mkv");
+        let status = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=64x64:d=1",
+                "-i",
+            ])
+            .arg(&ass_path)
+            .args([
+                "-map", "0", "-map", "1", "-c:v", "ffv1", "-c:s", "copy", "-attach",
+            ])
+            .arg(&bold)
+            .args([
+                "-metadata:s:t:0",
+                "mimetype=application/vnd.ms-opentype",
+                "-metadata:s:t:0",
+                "filename=AdobeArabic-Bold.otf",
+            ])
+            .arg(&mkv)
+            .status()
+            .await
+            .expect("ffmpeg must be installed");
+        assert!(status.success());
+
+        let empty_fonts = dir.path().join("empty");
+        std::fs::create_dir_all(&empty_fonts).unwrap();
+        let mut config = Config {
+            font_dirs: vec![empty_fonts.display().to_string()],
+            api_base_url: "http://127.0.0.1:9".into(),
+            ..Config::default()
+        };
+
+        // Only Bold available anywhere: reported as too bold, file untouched.
+        let report = repair_fonts(&config, &mkv).await.unwrap();
+        assert!(report.added.is_empty());
+        assert_eq!(
+            report.missing_fonts,
+            vec!["adobe arabic (Regular)".to_string()]
+        );
+
+        // The Regular face shows up in the font folder: retry adds it.
+        let fonts_dir = dir.path().join("fonts");
+        std::fs::create_dir_all(&fonts_dir).unwrap();
+        std::fs::write(
+            fonts_dir.join("AdobeArabic-Regular.otf"),
+            synthetic_face_font("Adobe Arabic", "Adobe Arabic", 400, 1 << 6),
+        )
+        .unwrap();
+        config.font_dirs = vec![fonts_dir.display().to_string()];
+        let report = repair_fonts(&config, &mkv).await.unwrap();
+        assert_eq!(report.added, vec!["AdobeArabic-Regular.otf".to_string()]);
+        assert!(
+            report.missing_fonts.is_empty(),
+            "{:?}",
+            report.missing_fonts
+        );
+        assert_eq!(
+            ffprobe_attachments(&mkv).await,
+            vec![
+                "adobearabic-bold.otf".to_string(),
+                "adobearabic-regular.otf".to_string()
+            ]
+        );
+    }
+
     #[test]
     fn parses_ass_streams_and_attachments() {
         let probe = serde_json::json!({
@@ -449,18 +573,38 @@ Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\\fnCrdlNowhereFont}Hello\n";
     }
 
     #[test]
-    fn only_fonts_without_embedded_match_are_wanted() {
-        let embedded: HashSet<String> = ["arial", "arialbold", "dejavusans"]
+    fn reports_missing_names_and_too_bold_faces() {
+        let face = |family: &str, full: &str, bold: bool| SfntFace {
+            families: [font_key(family)].into_iter().collect(),
+            full_names: [font_key(full)].into_iter().collect(),
+            bold,
+            italic: false,
+        };
+        let available = [
+            face("Arial", "Arial", false),
+            face("Arial", "Arial Bold", true),
+            face("Adobe Arabic", "Adobe Arabic Bold", true),
+        ];
+        let names: Vec<String> = ["Arial", "Arial Bold", "Adobe Arabic", "Arial Unicode MS"]
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let requested: Vec<String> = ["Arial", "Arial Bold", "Tahoma", "@Tahoma", "Comic Sans MS"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let faces = vec![
+            FaceRequest::regular("Arial"),
+            FaceRequest::regular("adobe arabic"),
+            FaceRequest {
+                family: "Arial".into(),
+                bold: true,
+                italic: true,
+            },
+        ];
         assert_eq!(
-            uncovered_fonts(&requested, &embedded),
-            vec!["Tahoma".to_string(), "Comic Sans MS".to_string()]
+            not_original(&names, &faces, &available),
+            vec!["adobe arabic (Regular)", "Arial Unicode MS"]
+        );
+        assert_eq!(
+            uncovered_names(&names, &available),
+            vec!["Arial Unicode MS".to_string()]
         );
     }
 
