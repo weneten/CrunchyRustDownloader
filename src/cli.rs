@@ -81,7 +81,7 @@ pub enum Command {
     List(ListArgs),
     /// Downloads an episode, a season or a whole series as MKV.
     Download(DownloadArgs),
-    /// Starts the local Web UI in your browser (search, browse, queue, archive, settings).
+    /// Starts the local Web UI (search, browse, queue, archive, settings).
     Web(WebArgs),
     /// Registers existing MKV files created by crdl, so that renamed or moved
     /// episodes are recognized and not downloaded again.
@@ -269,15 +269,25 @@ pub struct WebArgs {
     pub url: Option<String>,
 
     /// Bind address (default: 127.0.0.1; use 0.0.0.0 for LAN access).
-    #[arg(long, default_value = "127.0.0.1", value_name = "HOST")]
+    #[arg(
+        long,
+        env = "CRDL_HOST",
+        default_value = "127.0.0.1",
+        value_name = "HOST"
+    )]
     pub host: String,
 
     /// Port to listen on (default: 8787; 0 picks a random free port).
-    #[arg(long, default_value_t = 8787, value_name = "PORT")]
+    #[arg(long, env = "CRDL_PORT", default_value_t = 8787, value_name = "PORT")]
     pub port: u16,
 
-    /// Do not automatically open the Web UI in the default browser.
-    #[arg(long)]
+    /// Open the Web UI in the default browser after starting (off by default,
+    /// so headless servers and containers never try to launch one).
+    #[arg(long, env = "CRDL_OPEN_BROWSER")]
+    pub open: bool,
+
+    /// Deprecated: the browser is no longer opened unless `--open` is given.
+    #[arg(long, hide = true)]
     pub no_open: bool,
 }
 
@@ -529,7 +539,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 WebOptions {
                     host: web_args.host.clone(),
                     port: web_args.port,
-                    open_browser: !web_args.no_open,
+                    open_browser: web_args.open && !web_args.no_open,
                     initial_url: web_args.url.clone(),
                 },
             )
@@ -1003,7 +1013,7 @@ async fn run_download(
             WebOptions {
                 host: "127.0.0.1".to_string(),
                 port: 8787,
-                open_browser: true,
+                open_browser: false,
                 initial_url,
             },
         )

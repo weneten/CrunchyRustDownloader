@@ -21,7 +21,7 @@ axum = "0.8"
 base64 = "0.22"
 block-padding = "0.3"
 cbc = { version = "0.1", features = ["alloc", "block-padding"] }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 cmac = "0.7"
 ctr = "0.9"
 futures = "0.3"

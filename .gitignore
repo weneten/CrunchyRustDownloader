@@ -15,3 +15,8 @@ client_id.bin
 private_key.pem
 config.toml
 .env
+
+# Docker volumes
+/config/
+/downloads/
+/docker-compose.override.yml

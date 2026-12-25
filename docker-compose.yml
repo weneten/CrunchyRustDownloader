@@ -1,0 +1,18 @@
+services:
+  crdl:
+    build: .
+    image: crdl-rs:latest
+    container_name: crdl
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    environment:
+      TZ: ${TZ:-UTC}
+      # Owner of ./config and ./downloads on the host (default 1000:1000).
+      # PUID: 1000
+      # PGID: 1000
+      # RUST_LOG: info
+    volumes:
+      - ./config:/config
+      # Download folder on the host; set CRDL_DOWNLOADS in .env to change it.
+      - ${CRDL_DOWNLOADS:-./downloads}:/downloads

@@ -82,6 +82,8 @@ pub fn build_router(state: Arc<WebState>) -> Router {
         .route("/api/archive/delete", post(api_archive_delete))
         .route("/api/import", post(api_import))
         .route("/api/logs/clear", post(api_logs_clear))
+        .route("/api/fs/list", get(api_fs_list))
+        .route("/api/fs/mkdir", post(api_fs_mkdir))
         .with_state(state)
 }
 
@@ -2311,4 +2313,197 @@ async fn api_logs_clear(State(state): State<Arc<WebState>>) -> ApiResult<OkRespo
     let mut inner = state.inner.lock().await;
     inner.logs.clear();
     Ok(Json(OkResponse { ok: true }))
+}
+
+// ---------------------------------------------------------------------------
+// Folder browser (directory picker for the output directory etc.)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct FsListQuery {
+    path: Option<String>,
+    #[serde(default)]
+    hidden: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct FsDirEntry {
+    name: String,
+    path: String,
+}
+
+#[derive(Debug, Serialize)]
+struct FsPlace {
+    label: String,
+    path: String,
+}
+
+#[derive(Debug, Serialize)]
+struct FsListResponse {
+    path: String,
+    parent: Option<String>,
+    writable: bool,
+    entries: Vec<FsDirEntry>,
+    places: Vec<FsPlace>,
+}
+
+fn path_string(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// Makes `path` absolute (relative to the working directory) and resolves
+/// `..`/symlinks where possible.
+fn absolutize_path(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    fs::canonicalize(&abs).unwrap_or(abs)
+}
+
+fn dir_is_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".crdl-write-test-{}", uuid::Uuid::new_v4()));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn fs_places(config: &Config) -> Vec<FsPlace> {
+    let mut candidates: Vec<(String, PathBuf)> = vec![
+        ("Output directory".to_string(), config.output_dir_path()),
+        ("Working directory".to_string(), PathBuf::from(".")),
+        ("Home".to_string(), expand_tilde("~")),
+    ];
+    if cfg!(windows) {
+        for letter in b'A'..=b'Z' {
+            let drive = format!("{}:\\", letter as char);
+            candidates.push((drive.clone(), PathBuf::from(drive)));
+        }
+    } else {
+        for (label, path) in [
+            ("/downloads", "/downloads"),
+            ("/mnt", "/mnt"),
+            ("/media", "/media"),
+            ("/", "/"),
+        ] {
+            candidates.push((label.to_string(), PathBuf::from(path)));
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut places = Vec::new();
+    for (label, path) in candidates {
+        let abs = absolutize_path(&path);
+        if abs.is_dir() && seen.insert(abs.clone()) {
+            places.push(FsPlace {
+                label,
+                path: path_string(&abs),
+            });
+        }
+    }
+    places
+}
+
+async fn api_fs_list(
+    State(state): State<Arc<WebState>>,
+    Query(query): Query<FsListQuery>,
+) -> ApiResult<FsListResponse> {
+    let config = state.config_snapshot().await;
+    let requested = query
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(expand_tilde)
+        .unwrap_or_else(|| config.output_dir_path());
+
+    // A folder that does not exist (yet) opens its nearest existing parent.
+    let mut dir = absolutize_path(&requested);
+    while !dir.is_dir() {
+        match dir.parent() {
+            Some(parent) => dir = parent.to_path_buf(),
+            None => {
+                return Err(ApiError::not_found(format!(
+                    "Folder not found: {}",
+                    requested.display()
+                )))
+            }
+        }
+    }
+
+    let reader = fs::read_dir(&dir)
+        .map_err(|e| ApiError::bad_request(format!("Cannot open {}: {e}", dir.display())))?;
+    let mut entries: Vec<FsDirEntry> = reader
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !query.hidden && name.starts_with('.') {
+                return None;
+            }
+            let path = entry.path();
+            // fs::metadata follows symlinks, so linked folders show up too.
+            fs::metadata(&path).ok().filter(|m| m.is_dir())?;
+            Some(FsDirEntry {
+                name,
+                path: path_string(&path),
+            })
+        })
+        .collect();
+    entries.sort_by_key(|e| e.name.to_lowercase());
+
+    Ok(Json(FsListResponse {
+        parent: dir.parent().map(path_string),
+        writable: dir_is_writable(&dir),
+        path: path_string(&dir),
+        entries,
+        places: fs_places(&config),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct FsMkdirRequest {
+    parent: String,
+    name: String,
+}
+
+#[derive(Debug, Serialize)]
+struct FsMkdirResponse {
+    path: String,
+}
+
+async fn api_fs_mkdir(Json(req): Json<FsMkdirRequest>) -> ApiResult<FsMkdirResponse> {
+    let name = req.name.trim();
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return Err(ApiError::bad_request(
+            "Invalid folder name (no slashes, not empty).",
+        ));
+    }
+    let parent = absolutize_path(&expand_tilde(req.parent.trim()));
+    if !parent.is_dir() {
+        return Err(ApiError::not_found(format!(
+            "Folder not found: {}",
+            parent.display()
+        )));
+    }
+    let path = parent.join(name);
+    fs::create_dir(&path)
+        .map_err(|e| ApiError::bad_request(format!("Could not create {}: {e}", path.display())))?;
+    Ok(Json(FsMkdirResponse {
+        path: path_string(&path),
+    }))
 }

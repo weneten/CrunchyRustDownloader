@@ -1233,6 +1233,122 @@
     }
   }
 
+  // -------------------------------------------------------------------------
+  // Folder browser (pick a directory on the machine running crdl)
+  // -------------------------------------------------------------------------
+
+  const folderBrowser = { target: null, path: '', parent: null, loading: false };
+
+  function setFolderStatus(kind, message) {
+    const el = $('#folder-status');
+    el.className = `folder-status ${kind || ''}`;
+    el.textContent = message || '';
+  }
+
+  async function loadFolder(path) {
+    folderBrowser.loading = true;
+    setFolderStatus('', 'Loading…');
+    const params = new URLSearchParams();
+    if (path) params.set('path', path);
+    if ($('#folder-show-hidden').checked) params.set('hidden', 'true');
+    try {
+      const res = await apiFetch(`/api/fs/list?${params}`);
+      folderBrowser.path = res.path;
+      folderBrowser.parent = res.parent;
+      $('#folder-path').value = res.path;
+      $('#folder-up').disabled = !res.parent;
+
+      $('#folder-places').innerHTML = res.places
+        .map((p) => `<button type="button" class="btn btn-ghost btn-xs" data-folder-path="${esc(p.path)}" title="${esc(p.path)}">${esc(p.label)}</button>`)
+        .join('');
+
+      const list = $('#folder-list');
+      list.innerHTML = res.entries.length
+        ? res.entries
+          .map((e) => `<li role="option" tabindex="0" data-folder-path="${esc(e.path)}"><span class="folder-icon" aria-hidden="true">📁</span><span>${esc(e.name)}</span></li>`)
+          .join('')
+        : '<li class="folder-empty">No subfolders</li>';
+      list.scrollTop = 0;
+
+      if (res.writable) setFolderStatus('ok', `✓ Writable · ${res.entries.length} subfolder(s)`);
+      else setFolderStatus('warn', '⚠ crdl cannot write here (missing permissions). Downloads to this folder will fail.');
+    } catch (err) {
+      setFolderStatus('error', err.message);
+    } finally {
+      folderBrowser.loading = false;
+    }
+  }
+
+  function openFolderBrowser(targetId) {
+    const input = document.getElementById(targetId);
+    if (!input) return;
+    folderBrowser.target = input;
+    $('#folder-new-name').value = '';
+    $('#folder-modal').classList.remove('hidden');
+    loadFolder(input.value.trim());
+    $('#folder-list').focus();
+  }
+
+  function selectCurrentFolder() {
+    const input = folderBrowser.target;
+    if (!input || !folderBrowser.path) return;
+    input.value = folderBrowser.path;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    closeModals();
+    toast(`Folder selected: ${folderBrowser.path}`, 'success');
+  }
+
+  async function createFolder(ev) {
+    ev.preventDefault();
+    const name = $('#folder-new-name').value.trim();
+    if (!name || !folderBrowser.path) return;
+    try {
+      const res = await apiFetch('/api/fs/mkdir', { method: 'POST', json: { parent: folderBrowser.path, name } });
+      $('#folder-new-name').value = '';
+      await loadFolder(res.path);
+    } catch (err) {
+      setFolderStatus('error', err.message);
+    }
+  }
+
+  function bindFolderBrowser() {
+    for (const btn of $$('[data-browse-target]')) {
+      btn.addEventListener('click', () => openFolderBrowser(btn.dataset.browseTarget));
+    }
+    const modal = $('#folder-modal');
+    modal.addEventListener('click', (ev) => {
+      if (ev.target === ev.currentTarget) { closeModals(); return; }
+      const item = ev.target.closest('[data-folder-path]');
+      if (item && !folderBrowser.loading) loadFolder(item.dataset.folderPath);
+    });
+    $('#folder-list').addEventListener('keydown', (ev) => {
+      const item = ev.target.closest('[data-folder-path]');
+      if (!item) return;
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        loadFolder(item.dataset.folderPath);
+      } else if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+        ev.preventDefault();
+        const sibling = ev.key === 'ArrowDown' ? item.nextElementSibling : item.previousElementSibling;
+        if (sibling) sibling.focus();
+      } else if (ev.key === 'Backspace' && folderBrowser.parent) {
+        ev.preventDefault();
+        loadFolder(folderBrowser.parent);
+      }
+    });
+    $('#folder-up').addEventListener('click', () => {
+      if (folderBrowser.parent) loadFolder(folderBrowser.parent);
+    });
+    $('#folder-path-form').addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      loadFolder($('#folder-path').value.trim());
+    });
+    $('#folder-show-hidden').addEventListener('change', () => loadFolder(folderBrowser.path));
+    $('#folder-mkdir-form').addEventListener('submit', createFolder);
+    $('#folder-select').addEventListener('click', selectCurrentFolder);
+  }
+
   async function submitBatchUrls(ev) {
     ev.preventDefault();
     const raw = $('#batch-urls').value;
@@ -2554,6 +2670,7 @@
       if (ev.target === ev.currentTarget) closeModals();
     });
     $('#batch-form').addEventListener('submit', submitBatchUrls);
+    bindFolderBrowser();
 
     // Queue controls
     $('#btn-queue-pause').addEventListener('click', async () => {

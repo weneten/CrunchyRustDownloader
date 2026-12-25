@@ -219,10 +219,13 @@
               </div>
 
               <div class="opt-panel" role="tabpanel" id="opt-panel-files" aria-labelledby="opt-tab-files">
-                <label class="field">
+                <div class="field">
                   <span class="field-label">Output directory</span>
-                  <input type="text" class="input mono" id="opt-output-dir" placeholder=".">
-                </label>
+                  <div class="input-action-row">
+                    <input type="text" class="input mono" id="opt-output-dir" placeholder="." aria-label="Output directory">
+                    <button type="button" class="btn btn-secondary btn-sm" data-browse-target="opt-output-dir">Browse…</button>
+                  </div>
+                </div>
                 <label class="field">
                   <span class="field-label">Output template</span>
                   <textarea class="textarea mono" id="opt-output-template" rows="3" spellcheck="false" placeholder="default / jellyfin / plex / custom"></textarea>
@@ -321,14 +324,20 @@
                 </div>
               </div>
               <div class="import-grid">
-                <label class="field">
+                <div class="field">
                   <span class="field-label">Scan Directory <span class="muted-text">(optional, defaults to output dir)</span></span>
-                  <input type="text" class="input input-sm mono" id="import-dir" placeholder="/path/to/scan">
-                </label>
-                <label class="field">
+                  <div class="input-action-row">
+                    <input type="text" class="input input-sm mono" id="import-dir" placeholder="/path/to/scan" aria-label="Scan Directory">
+                    <button type="button" class="btn btn-secondary btn-sm" data-browse-target="import-dir">Browse…</button>
+                  </div>
+                </div>
+                <div class="field">
                   <span class="field-label">Archive Output Dir (<code>--output-dir</code>)</span>
-                  <input type="text" class="input input-sm mono" id="import-output-dir" placeholder="Default config output dir">
-                </label>
+                  <div class="input-action-row">
+                    <input type="text" class="input input-sm mono" id="import-output-dir" placeholder="Default config output dir" aria-label="Archive Output Dir">
+                    <button type="button" class="btn btn-secondary btn-sm" data-browse-target="import-output-dir">Browse…</button>
+                  </div>
+                </div>
                 <label class="switch-row import-force-wrap">
                   <input type="checkbox" id="import-force">
                   <span>Force overwrite existing archive entries (<code>--force</code>)</span>
@@ -496,10 +505,13 @@
               <p class="muted-text text-sm">Configure target directory, naming preset or custom template, and cross-platform filename sanitization.</p>
             </div>
             <div class="settings-grid">
-              <label class="field field-full">
-                <span class="field-label">Output Directory<span class="info-tip" tabindex="0" data-tip="Base folder where downloaded MKVs, the archive (.crdl-rs-archive.json) and temporary resume folders (.crdl-rs-work) are stored. Supports ~ for your home directory.">i</span></span>
-                <input type="text" class="input mono" id="cfg-output-dir" placeholder=".">
-              </label>
+              <div class="field field-full">
+                <span class="field-label">Output Directory<span class="info-tip" tabindex="0" data-tip="Base folder where downloaded MKVs, the archive (.crdl-rs-archive.json) and temporary resume folders (.crdl-rs-work) are stored. Supports ~ for your home directory. Use Browse to pick a folder on the server.">i</span></span>
+                <div class="input-action-row">
+                  <input type="text" class="input mono" id="cfg-output-dir" placeholder="." aria-label="Output Directory">
+                  <button type="button" class="btn btn-secondary btn-sm" data-browse-target="cfg-output-dir">Browse…</button>
+                </div>
+              </div>
 
               <div class="field field-full">
                 <div class="field-label-row">
@@ -753,6 +765,37 @@
           <button type="submit" class="btn btn-primary" id="btn-batch-submit">Enqueue URLs</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Folder Browser Modal -->
+  <div class="modal-backdrop hidden" id="folder-modal" role="dialog" aria-modal="true" aria-labelledby="folder-modal-title">
+    <div class="modal-card folder-card">
+      <div class="modal-header">
+        <h3 id="folder-modal-title">Choose Folder</h3>
+        <button type="button" class="modal-close" data-close-modal aria-label="Close modal">&times;</button>
+      </div>
+      <div class="modal-body folder-body">
+        <form class="input-action-row" id="folder-path-form">
+          <button type="button" class="btn btn-secondary btn-sm" id="folder-up" title="Parent folder" aria-label="Parent folder">↑</button>
+          <input type="text" class="input mono" id="folder-path" spellcheck="false" aria-label="Folder path">
+          <button type="submit" class="btn btn-secondary btn-sm">Go</button>
+        </form>
+        <div class="folder-places" id="folder-places"></div>
+        <ul class="folder-list" id="folder-list" role="listbox" aria-label="Subfolders"></ul>
+        <div class="folder-status" id="folder-status"></div>
+        <div class="folder-tools">
+          <form class="input-action-row" id="folder-mkdir-form">
+            <input type="text" class="input input-sm" id="folder-new-name" placeholder="New folder name" aria-label="New folder name">
+            <button type="submit" class="btn btn-secondary btn-sm">Create</button>
+          </form>
+          <label class="switch-row"><input type="checkbox" id="folder-show-hidden"><span>Show hidden</span></label>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-modal>Cancel</button>
+          <button type="button" class="btn btn-primary" id="folder-select">Use this folder</button>
+        </div>
+      </div>
     </div>
   </div>
 

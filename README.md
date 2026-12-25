@@ -398,16 +398,63 @@ separate main languages, use `--main-audio-lang`/`--main-subs-lang` instead.
 
 ## Web UI
 
-Start the embedded local Web UI (automatically opens your default browser):
+Start the embedded local Web UI and open the printed URL in your browser.
+No browser is launched automatically (headless servers and containers stay
+quiet); pass `--open` (or set `CRDL_OPEN_BROWSER=1`) if you want that:
 
 ```sh
 crdl web
+crdl web --open
 crdl web https://www.crunchyroll.com/series/GY...
 crdl download https://www.crunchyroll.com/watch/GE... --web
 
-# Custom port, headless, or LAN/NAS access:
-crdl web --port 9000 --no-open
-crdl web --host 0.0.0.0 --port 8787 --no-open
+# Custom port or LAN/NAS access (also via CRDL_HOST / CRDL_PORT):
+crdl web --port 9000
+crdl web --host 0.0.0.0 --port 8787
+```
+
+### Docker
+
+A `Dockerfile` and `docker-compose.yml` are included. The container runs the
+Web UI on port 8787, keeps `config.toml`, uploaded `.wvd` files and the font
+cache in `./config`, and writes downloads (plus the archive) to `./downloads`:
+
+```sh
+docker compose up -d --build
+# then open http://<server-ip>:8787
+```
+
+Set the cookie and Widevine device in the Web UI settings (upload the `.wvd`
+there). The container creates both folders itself and runs as UID/GID
+`1000:1000`; set `PUID`/`PGID` in `docker-compose.yml` if your host user
+differs. The Web UI has no authentication: only expose it on trusted
+networks or behind a reverse proxy with auth.
+
+Machine-specific settings belong in a `.env` file next to the compose file
+(it is git-ignored), for example:
+
+```sh
+CRDL_DOWNLOADS=/path/to/your/media   # host folder mounted as /downloads
+TZ=Europe/Berlin                     # container time zone (default UTC)
+```
+
+The output directory can also be picked in the Web UI with **Browse…**, which
+opens a folder browser for the machine (or container) running crdl. Inside a
+container it only sees mounted folders; to make more of a disk selectable, add
+a `docker-compose.override.yml` (also git-ignored), ideally mounting the folder
+under the same path as on the host so paths look identical:
+
+```yaml
+services:
+  crdl:
+    volumes:
+      - /path/to/your/disk:/path/to/your/disk
+```
+
+CLI commands work too:
+
+```sh
+docker compose run --rm crdl doctor
 ```
 
 The Web UI exposes every CLI feature plus visual browsing in one offline-ready

@@ -452,6 +452,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn folder_browser_lists_and_creates_folders() {
+        let srv = spawn_test_server(Config::default()).await;
+        fs::create_dir_all(srv.output_dir.join("Beta")).unwrap();
+        fs::create_dir_all(srv.output_dir.join("alpha")).unwrap();
+        fs::create_dir_all(srv.output_dir.join(".hidden")).unwrap();
+        fs::write(srv.output_dir.join("file.mkv"), b"x").unwrap();
+        let out = fs::canonicalize(&srv.output_dir).unwrap();
+
+        // Without a path the configured output directory is opened.
+        let (status, body) = get_json(&srv, "/api/fs/list").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["path"], json!(out.display().to_string()));
+        assert_eq!(body["writable"], json!(true));
+        let names: Vec<&str> = body["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["alpha", "Beta"], "dirs only, sorted, no hidden");
+        assert!(body["places"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["label"] == "Output directory"));
+
+        let (_, hidden) = get_json(&srv, "/api/fs/list?hidden=true").await;
+        assert_eq!(hidden["entries"].as_array().unwrap().len(), 3);
+
+        // A missing folder opens its nearest existing parent.
+        let missing = out.join("does/not/exist");
+        let (status, body) = get_json(
+            &srv,
+            &format!(
+                "/api/fs/list?path={}",
+                url::form_urlencoded::byte_serialize(missing.display().to_string().as_bytes())
+                    .collect::<String>()
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["path"], json!(out.display().to_string()));
+
+        // mkdir creates a subfolder and rejects path traversal.
+        let (status, body) = post_json(
+            &srv,
+            "/api/fs/mkdir",
+            json!({ "parent": out.display().to_string(), "name": "New Show" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(out.join("New Show").is_dir());
+        for bad in ["..", "a/b", "  "] {
+            let (status, _) = post_json(
+                &srv,
+                "/api/fs/mkdir",
+                json!({ "parent": out.display().to_string(), "name": bad }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "name {bad:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn archive_list_and_prune_work() {
         let srv = spawn_test_server(Config::default()).await;
         let archive = Archive::new(&srv.output_dir);
