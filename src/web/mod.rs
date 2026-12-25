@@ -516,6 +516,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn archive_font_retry_adds_fonts_and_updates_the_archive() {
+        let fonts_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            fonts_dir.path().join("CrdlTestFont.ttf"),
+            crate::fonts::tests::synthetic_ttf("CrdlTestFont"),
+        )
+        .unwrap();
+        let config = Config {
+            font_dirs: vec![fonts_dir.path().display().to_string()],
+            api_base_url: "http://127.0.0.1:9".into(),
+            ..Config::default()
+        };
+        let srv = spawn_test_server(config).await;
+
+        let ass = "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\n\
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+Style: Default,CrdlTestFont,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n\n\
+[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Hi\n";
+        let ass_path = srv.output_dir.join("sub.ass");
+        fs::write(&ass_path, ass).unwrap();
+        let mkv = srv.output_dir.join("Show - S01E01.mkv");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=64x64:d=1",
+                "-i",
+            ])
+            .arg(&ass_path)
+            .args(["-map", "0", "-map", "1", "-c:v", "ffv1", "-c:s", "copy"])
+            .arg(&mkv)
+            .status()
+            .expect("ffmpeg must be installed");
+        assert!(status.success());
+        Archive::new(&srv.output_dir)
+            .record(ArchiveEntry {
+                ids: vec!["GE001".into()],
+                path: mkv.clone(),
+                missing_fonts: vec!["CrdlTestFont".into()],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let (_, listed) = get_json(&srv, "/api/archive").await;
+        assert_eq!(
+            listed["entries"][0]["missing_fonts"],
+            json!(["CrdlTestFont"])
+        );
+
+        // No paths: every entry with missing fonts is retried.
+        let (status, body) = post_json(&srv, "/api/archive/fonts", json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["results"][0]["added"], json!(["CrdlTestFont.ttf"]));
+        assert_eq!(body["results"][0]["missing_fonts"], json!([]));
+        assert_eq!(body["results"][0]["error"], Value::Null);
+
+        let (_, listed) = get_json(&srv, "/api/archive").await;
+        assert_eq!(listed["entries"][0]["missing_fonts"], json!([]));
+
+        // Nothing left to retry.
+        let (_, body) = post_json(&srv, "/api/archive/fonts", json!({})).await;
+        assert_eq!(body["results"], json!([]));
+    }
+
+    #[tokio::test]
     async fn archive_list_and_prune_work() {
         let srv = spawn_test_server(Config::default()).await;
         let archive = Archive::new(&srv.output_dir);
@@ -701,6 +771,7 @@ mod tests {
                 audio: vec!["de-DE".into()],
                 subtitles: vec!["de-DE".into()],
                 cc: vec![],
+                ..Default::default()
             })
             .unwrap();
 

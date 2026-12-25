@@ -6,6 +6,7 @@ pub mod config;
 pub mod decrypt;
 pub mod download;
 pub mod error;
+pub mod fontfix;
 pub mod fonts;
 pub mod manifest;
 pub mod mux;

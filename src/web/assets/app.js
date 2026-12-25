@@ -1691,6 +1691,7 @@
         ${tags.map((t) => `<span class="job-tag">${esc(t)}</span>`).join('')}
       </div>
       ${job.output ? `<div class="job-output mono" title="${esc(job.output)}">${esc(job.output)}</div>` : ''}
+      ${job.status === 'done' && job.output ? fontWarningHtml(job.missing_fonts, job.output) : ''}
     `;
     const metaEl = card.querySelector('.job-meta');
     if (metaEl && metaEl.dataset.sig !== metaHtml) {
@@ -1772,6 +1773,54 @@
     }
   }
 
+  function fontWarningHtml(fonts, path) {
+    if (!Array.isArray(fonts) || fonts.length === 0) return '';
+    return `
+      <div class="font-warning" role="status">
+        <span class="font-warning-text">⚠ Subtitle font${fonts.length === 1 ? '' : 's'} not embedded as original: <strong>${esc(fonts.join(', '))}</strong>. Upload the .ttf/.otf under Settings → MKV Attachments (or put it in the fonts folder), then retry. Only the fonts are added; nothing is downloaded again.</span>
+        ${path ? `<button type="button" class="btn btn-secondary btn-xs" data-fonts-retry="${esc(path)}">Retry fonts</button>` : ''}
+      </div>`;
+  }
+
+  async function retryFonts(body, btn) {
+    const buttons = btn ? [btn] : [];
+    const global = $('#btn-archive-fonts');
+    buttons.push(global);
+    const labels = buttons.map((b) => b.textContent);
+    for (const b of buttons) b.disabled = true;
+    if (btn) btn.textContent = 'Checking…';
+    global.textContent = 'Checking fonts…';
+    try {
+      const res = await apiFetch('/api/archive/fonts', { method: 'POST', json: body });
+      const results = Array.isArray(res.results) ? res.results : [];
+      if (results.length === 0) {
+        toast('No episodes with missing fonts', 'info');
+      } else {
+        const added = results.reduce((n, r) => n + (r.added ? r.added.length : 0), 0);
+        const stillMissing = results.filter((r) => r.missing_fonts && r.missing_fonts.length).length;
+        const failed = results.filter((r) => r.error).length;
+        let msg = `Fonts checked in ${results.length} file(s): ${added} font file(s) added`;
+        if (stillMissing) msg += `, ${stillMissing} still incomplete`;
+        if (failed) msg += `, ${failed} failed (see Logs)`;
+        toast(msg, failed ? 'error' : (stillMissing ? 'info' : 'success'), 6000);
+        // Queue cards reflect the new state as well.
+        for (const r of results) {
+          for (const job of state.queue || []) {
+            if (job.output && (job.output === r.path || job.output.endsWith(`/${r.path}`))) {
+              job.missing_fonts = r.missing_fonts || [];
+            }
+          }
+        }
+        if (typeof renderQueue === 'function') renderQueue();
+      }
+      await loadArchive();
+    } catch (err) {
+      toast(`Font retry failed: ${err.message}`, 'error');
+    } finally {
+      buttons.forEach((b, i) => { b.disabled = false; b.textContent = labels[i]; });
+    }
+  }
+
   function renderArchive() {
     const entries = state.archiveEntries;
     const missingCount = entries.filter((e) => !e.exists).length;
@@ -1779,6 +1828,11 @@
     $('#archive-output-dir').textContent = state.archiveOutputDir || '.';
     $('#archive-count').textContent = String(entries.length);
     $('#archive-missing-count').textContent = String(missingCount);
+    const fontIssues = entries.filter((e) => e.exists && e.missing_fonts && e.missing_fonts.length).length;
+    const fontsBtn = $('#btn-archive-fonts');
+    if (!fontsBtn.disabled) {
+      fontsBtn.textContent = fontIssues ? `Retry missing fonts (${fontIssues})` : 'Retry missing fonts';
+    }
 
     const badge = $('#badge-archive');
     if (entries.length > 0) {
@@ -1792,6 +1846,7 @@
     const filtered = entries.filter((e) => {
       if (state.archiveStatusFilter === 'exists' && !e.exists) return false;
       if (state.archiveStatusFilter === 'missing' && e.exists) return false;
+      if (state.archiveStatusFilter === 'fonts' && !(e.missing_fonts && e.missing_fonts.length)) return false;
       if (!q) return true;
       const hay = [
         e.path,
@@ -1828,6 +1883,7 @@
               ${subs.length ? `<span class="job-tag">Subs: ${esc(subs.join(', '))}</span>` : ''}
               ${cc.length ? `<span class="job-tag">CC: ${esc(cc.join(', '))}</span>` : ''}
             </div>
+            ${e.exists ? fontWarningHtml(e.missing_fonts, e.path) : ''}
           </div>
           <div class="archive-card-actions">
             ${e.exists
@@ -2790,6 +2846,15 @@
     // Archive & Import controls
     $('#btn-archive-refresh').addEventListener('click', loadArchive);
     $('#btn-archive-prune').addEventListener('click', pruneArchive);
+    $('#btn-archive-fonts').addEventListener('click', (ev) => {
+      // Shift+click checks every file, also ones from before this feature.
+      retryFonts(ev.shiftKey ? { all: true } : {}, null);
+    });
+    document.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('[data-fonts-retry]');
+      if (!btn || btn.disabled) return;
+      retryFonts({ paths: [btn.dataset.fontsRetry] }, btn);
+    });
     $('#archive-list').addEventListener('click', async (ev) => {
       const delBtn = ev.target.closest('[data-archive-delete]');
       if (!delBtn) return;

@@ -301,6 +301,7 @@
               <p class="page-sub"><strong id="archive-count">0</strong> episodes, <strong id="archive-missing-count">0</strong> missing on disk, in <code id="archive-output-dir">.</code></p>
               <div class="page-actions">
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-toggle-import" aria-expanded="false" aria-controls="import-panel">Import MKVs</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-archive-fonts" title="Search again for subtitle fonts that are missing in finished episodes and add them without downloading again">Retry missing fonts</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-archive-prune">Prune missing</button>
                 <button type="button" class="btn btn-ghost btn-sm" id="btn-archive-refresh">Refresh</button>
               </div>
@@ -311,6 +312,7 @@
                 <button type="button" class="seg-btn active archive-status-btn" data-status="all">All</button>
                 <button type="button" class="seg-btn archive-status-btn" data-status="exists">On disk</button>
                 <button type="button" class="seg-btn archive-status-btn" data-status="missing">Missing</button>
+                <button type="button" class="seg-btn archive-status-btn" data-status="fonts">Fonts missing</button>
               </div>
             </div>
           </header>

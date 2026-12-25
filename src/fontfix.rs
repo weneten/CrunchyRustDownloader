@@ -1,0 +1,470 @@
+//! Adds missing ASS subtitle fonts to an MKV that was already downloaded,
+//! without downloading the episode again.
+//!
+//! 1. One FFmpeg pass extracts every ASS subtitle stream and dumps the fonts
+//!    already attached to the file into a temporary folder.
+//! 2. Fonts referenced by the subtitles but not covered by an attached font
+//!    are resolved again (font folders, cache, system, Crunchyroll, Google).
+//! 3. If new font files were found, the MKV is remuxed with stream copy
+//!    (video/audio/subtitles untouched) plus the new attachments and replaces
+//!    the original file atomically.
+
+use std::{
+    collections::HashSet,
+    ffi::OsString,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use serde_json::Value;
+
+use crate::{
+    archive::resolve_ffprobe,
+    config::Config,
+    error::{CrdlError, Result},
+    fonts, mux,
+};
+
+/// Outcome of [`repair_fonts`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FontRepairReport {
+    /// File names of the fonts that were newly attached.
+    pub added: Vec<String>,
+    /// Fonts that are still not available as the original (see
+    /// [`fonts::not_original`]).
+    pub missing_fonts: Vec<String>,
+}
+
+/// Removes the temporary working folder when the repair ends or fails.
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Streams of the MKV that matter for the font repair.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct MkvStreams {
+    /// Absolute stream indices of ASS/SSA subtitle streams.
+    ass_streams: Vec<u64>,
+    /// File names (lowercase) of attachments already in the file.
+    attachment_names: HashSet<String>,
+    /// Number of attachment streams (fonts, cover art, ...).
+    attachment_count: usize,
+}
+
+fn parse_streams(probe: &Value) -> MkvStreams {
+    let mut out = MkvStreams::default();
+    for stream in probe["streams"].as_array().into_iter().flatten() {
+        let codec_type = stream["codec_type"].as_str().unwrap_or_default();
+        let codec_name = stream["codec_name"].as_str().unwrap_or_default();
+        match codec_type {
+            "subtitle" if matches!(codec_name, "ass" | "ssa") => {
+                if let Some(index) = stream["index"].as_u64() {
+                    out.ass_streams.push(index);
+                }
+            }
+            "attachment" => {
+                out.attachment_count += 1;
+                let filename = stream["tags"]
+                    .as_object()
+                    .and_then(|tags| {
+                        tags.iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("filename"))
+                            .and_then(|(_, v)| v.as_str())
+                    })
+                    .unwrap_or_default();
+                if !filename.is_empty() {
+                    out.attachment_names.insert(filename.to_lowercase());
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+async fn probe_streams(ffprobe: &Path, mkv: &Path) -> Result<MkvStreams> {
+    let output = tokio::process::Command::new(ffprobe)
+        .args(["-v", "error", "-show_streams", "-of", "json"])
+        .arg(mkv)
+        .output()
+        .await
+        .map_err(|e| CrdlError::Mux(format!("Could not start {}: {e}", ffprobe.display())))?;
+    if !output.status.success() {
+        return Err(CrdlError::Mux(format!(
+            "ffprobe could not read {}: {}",
+            mkv.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(parse_streams(&serde_json::from_slice(&output.stdout)?))
+}
+
+async fn run_ffmpeg(ffmpeg: &Path, cwd: Option<&Path>, args: &[OsString]) -> Result<()> {
+    let mut cmd = tokio::process::Command::new(ffmpeg);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let output = cmd
+        .args(args)
+        .output()
+        .await
+        .map_err(|e| CrdlError::Mux(format!("Could not start {}: {e}", ffmpeg.display())))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let tail: String = stderr
+        .trim()
+        .chars()
+        .rev()
+        .take(600)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    Err(CrdlError::Mux(format!("FFmpeg failed: {tail}")))
+}
+
+/// Normalised font name, matching how [`mux::discover_font_files`] compares.
+fn font_key(name: &str) -> String {
+    name.trim()
+        .trim_start_matches('@')
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// Requested fonts that none of the embedded font names covers.
+fn uncovered_fonts(requested: &[String], embedded_names: &HashSet<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    requested
+        .iter()
+        .filter(|name| {
+            let key = font_key(name);
+            !key.is_empty() && seen.insert(key.clone()) && !embedded_names.contains(&key)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Folders searched for fonts: configured font folders plus the folders of
+/// manual attachments (Settings -> MKV Attachments uploads).
+pub fn font_search_dirs(font_dirs: &[PathBuf], attachments: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs = font_dirs.to_vec();
+    for parent in attachments.iter().filter_map(|a| a.parent()) {
+        if !parent.as_os_str().is_empty() && !dirs.iter().any(|d| d == parent) {
+            dirs.push(parent.to_path_buf());
+        }
+    }
+    dirs
+}
+
+/// Adds missing subtitle fonts to an existing MKV. See the module docs.
+pub async fn repair_fonts(config: &Config, mkv: &Path) -> Result<FontRepairReport> {
+    let mkv = std::fs::canonicalize(mkv)
+        .map_err(|e| CrdlError::InvalidInput(format!("{}: {e}", mkv.display())))?;
+    let ffmpeg = mux::resolve_ffmpeg(config)?;
+    let ffprobe = resolve_ffprobe(&ffmpeg)?;
+
+    let streams = probe_streams(&ffprobe, &mkv).await?;
+    if streams.ass_streams.is_empty() {
+        return Ok(FontRepairReport::default());
+    }
+
+    // 1. Extract subtitles and attached fonts in a single pass.
+    let tmp = TempDir(std::env::temp_dir().join(format!("crdl-fontfix-{}", uuid::Uuid::new_v4())));
+    tokio::fs::create_dir_all(&tmp.0).await?;
+    let mut args: Vec<OsString> = ["-v", "error", "-nostdin", "-y", "-dump_attachment:t", ""]
+        .iter()
+        .map(OsString::from)
+        .collect();
+    args.push("-i".into());
+    args.push(mkv.clone().into_os_string());
+    for index in &streams.ass_streams {
+        for part in ["-map", &format!("0:{index}"), "-c", "copy", "-f", "ass"] {
+            args.push(part.into());
+        }
+        args.push(format!("crdl-sub-{index}.ass").into());
+    }
+    run_ffmpeg(&ffmpeg, Some(&tmp.0), &args).await?;
+
+    let mut requested = Vec::new();
+    let mut embedded_names = HashSet::new();
+    let mut entries = tokio::fs::read_dir(&tmp.0).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("crdl-sub-") && name.ends_with(".ass") {
+            requested.extend(mux::extract_ass_fonts(&tokio::fs::read(&path).await?));
+        } else {
+            for font_name in mux::read_sfnt_font_names(&path) {
+                embedded_names.insert(font_key(&font_name));
+            }
+        }
+    }
+
+    // 2. Resolve the fonts that are not covered yet.
+    let wanted = uncovered_fonts(&requested, &embedded_names);
+    if wanted.is_empty() {
+        return Ok(FontRepairReport::default());
+    }
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| CrdlError::other(format!("HTTP client: {e}")))?;
+    let search_dirs = font_search_dirs(&config.font_dir_paths(), &config.attachment_paths());
+    let res = fonts::resolve_ass_fonts(
+        &http,
+        &config.api_base_url,
+        &wanted,
+        &search_dirs,
+        &fonts::font_cache_dir(),
+    )
+    .await;
+    let missing_fonts = fonts::not_original(&res);
+
+    // Fonts only count as new if no attachment of that name exists already
+    // (e.g. a look-alike attached during the download).
+    let mut seen_names = streams.attachment_names.clone();
+    let new_files: Vec<PathBuf> = res
+        .attached
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .map(|n| seen_names.insert(n.to_string_lossy().to_lowercase()))
+                .unwrap_or(false)
+        })
+        .collect();
+    if new_files.is_empty() {
+        return Ok(FontRepairReport {
+            added: Vec::new(),
+            missing_fonts,
+        });
+    }
+
+    // 3. Remux with stream copy plus the new fonts, then replace the file.
+    let parent = mkv.parent().unwrap_or(Path::new("."));
+    let out = parent.join(format!(".crdl-fontfix-{}.mkv", uuid::Uuid::new_v4()));
+    let cleanup = TempFile(out.clone());
+    let mut args: Vec<OsString> = ["-v", "error", "-nostdin", "-y", "-i"]
+        .iter()
+        .map(OsString::from)
+        .collect();
+    args.push(mkv.clone().into_os_string());
+    for part in ["-map", "0", "-c", "copy"] {
+        args.push(part.into());
+    }
+    let mut added = Vec::new();
+    for (i, font) in new_files.iter().enumerate() {
+        let idx = streams.attachment_count + i;
+        let name = font
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("font-{i}.ttf"));
+        args.push("-attach".into());
+        args.push(font.clone().into_os_string());
+        args.push(format!("-metadata:s:t:{idx}").into());
+        args.push(format!("mimetype={}", mux::attachment_mimetype(font)).into());
+        args.push(format!("-metadata:s:t:{idx}").into());
+        args.push(format!("filename={name}").into());
+        added.push(name);
+    }
+    for part in ["-max_muxing_queue_size", "4096", "-f", "matroska"] {
+        args.push(part.into());
+    }
+    args.push(out.clone().into_os_string());
+    run_ffmpeg(&ffmpeg, None, &args).await?;
+
+    let new_len = tokio::fs::metadata(&out)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let old_len = tokio::fs::metadata(&mkv)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
+    if new_len < old_len / 2 {
+        return Err(CrdlError::Mux(format!(
+            "Remuxed file is unexpectedly small ({new_len} of {old_len} bytes); original kept."
+        )));
+    }
+    tokio::fs::rename(&out, &mkv)
+        .await
+        .map_err(|e| CrdlError::Mux(format!("Could not replace {}: {e}", mkv.display())))?;
+    std::mem::forget(cleanup);
+
+    Ok(FontRepairReport {
+        added,
+        missing_fonts,
+    })
+}
+
+/// Removes the temporary remux output unless it replaced the original.
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn ffprobe_attachments(mkv: &Path) -> Vec<String> {
+        let out = tokio::process::Command::new("ffprobe")
+            .args(["-v", "error", "-show_streams", "-of", "json"])
+            .arg(mkv)
+            .output()
+            .await
+            .expect("ffprobe must be installed");
+        let probe: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let mut names: Vec<String> = parse_streams(&probe).attachment_names.into_iter().collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn adds_missing_fonts_to_existing_mkv_without_redownload() {
+        let dir = tempfile::tempdir().unwrap();
+        let fonts_dir = dir.path().join("fonts");
+        std::fs::create_dir_all(&fonts_dir).unwrap();
+        std::fs::write(
+            fonts_dir.join("CrdlTestFont.ttf"),
+            crate::fonts::tests::synthetic_ttf("CrdlTestFont"),
+        )
+        .unwrap();
+
+        let ass = "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\n\
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+Style: Default,CrdlTestFont,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n\n\
+[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\\fnCrdlNowhereFont}Hello\n";
+        let ass_path = dir.path().join("sub.ass");
+        std::fs::write(&ass_path, ass).unwrap();
+        let mkv = dir.path().join("episode.mkv");
+        let status = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=64x64:d=1",
+                "-i",
+            ])
+            .arg(&ass_path)
+            .args(["-map", "0", "-map", "1", "-c:v", "ffv1", "-c:s", "copy"])
+            .arg(&mkv)
+            .status()
+            .await
+            .expect("ffmpeg must be installed");
+        assert!(status.success());
+        assert!(ffprobe_attachments(&mkv).await.is_empty());
+
+        let config = Config {
+            font_dirs: vec![fonts_dir.display().to_string()],
+            // Not production: no Crunchyroll/Google requests.
+            api_base_url: "http://127.0.0.1:9".into(),
+            ..Config::default()
+        };
+
+        let report = repair_fonts(&config, &mkv).await.unwrap();
+        assert_eq!(report.added, vec!["CrdlTestFont.ttf".to_string()]);
+        assert_eq!(report.missing_fonts, vec!["CrdlNowhereFont".to_string()]);
+        assert_eq!(
+            ffprobe_attachments(&mkv).await,
+            vec!["crdltestfont.ttf".to_string()]
+        );
+
+        // Video and subtitle stream are still there, no temp files left.
+        let out = tokio::process::Command::new("ffprobe")
+            .args(["-v", "error", "-show_streams", "-of", "json"])
+            .arg(&mkv)
+            .output()
+            .await
+            .unwrap();
+        let probe: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let types: Vec<&str> = probe["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["codec_type"].as_str().unwrap())
+            .collect();
+        assert_eq!(types, ["video", "subtitle", "attachment"]);
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".crdl-fontfix-")
+            })
+            .collect();
+        assert!(leftovers.is_empty());
+
+        // A second run finds nothing new and leaves the file alone.
+        let again = repair_fonts(&config, &mkv).await.unwrap();
+        assert!(again.added.is_empty());
+        assert_eq!(again.missing_fonts, vec!["CrdlNowhereFont".to_string()]);
+    }
+
+    #[test]
+    fn parses_ass_streams_and_attachments() {
+        let probe = serde_json::json!({
+            "streams": [
+                {"index": 0, "codec_type": "video", "codec_name": "h264"},
+                {"index": 1, "codec_type": "audio", "codec_name": "aac"},
+                {"index": 2, "codec_type": "subtitle", "codec_name": "ass"},
+                {"index": 3, "codec_type": "subtitle", "codec_name": "subrip"},
+                {"index": 4, "codec_type": "subtitle", "codec_name": "ssa"},
+                {"index": 5, "codec_type": "attachment", "tags": {"filename": "Arial.ttf"}},
+                {"index": 6, "codec_type": "attachment", "tags": {"FILENAME": "cover.jpg"}},
+            ]
+        });
+        let streams = parse_streams(&probe);
+        assert_eq!(streams.ass_streams, vec![2, 4]);
+        assert_eq!(streams.attachment_count, 2);
+        assert!(streams.attachment_names.contains("arial.ttf"));
+        assert!(streams.attachment_names.contains("cover.jpg"));
+    }
+
+    #[test]
+    fn only_fonts_without_embedded_match_are_wanted() {
+        let embedded: HashSet<String> = ["arial", "arialbold", "dejavusans"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let requested: Vec<String> = ["Arial", "Arial Bold", "Tahoma", "@Tahoma", "Comic Sans MS"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            uncovered_fonts(&requested, &embedded),
+            vec!["Tahoma".to_string(), "Comic Sans MS".to_string()]
+        );
+    }
+
+    #[test]
+    fn search_dirs_include_attachment_folders_once() {
+        let dirs = font_search_dirs(
+            &[PathBuf::from("/fonts")],
+            &[
+                PathBuf::from("/config/uploads/a.ttf"),
+                PathBuf::from("/config/uploads/b.otf"),
+                PathBuf::from("/fonts/c.ttf"),
+            ],
+        );
+        assert_eq!(
+            dirs,
+            vec![PathBuf::from("/fonts"), PathBuf::from("/config/uploads")]
+        );
+    }
+}

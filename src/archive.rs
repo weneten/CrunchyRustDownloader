@@ -28,6 +28,11 @@ pub struct ArchiveEntry {
     pub audio: Vec<String>,
     pub subtitles: Vec<String>,
     pub cc: Vec<String>,
+    /// ASS subtitle fonts that are not embedded as the original font (missing
+    /// entirely or replaced by a look-alike). Empty if all are present or the
+    /// state is unknown.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_fonts: Vec<String>,
 }
 
 impl ArchiveEntry {
@@ -185,6 +190,20 @@ impl Archive {
         let removed = data.episodes.remove(idx);
         self.save(&data)?;
         Ok(Some(removed))
+    }
+
+    /// Updates the missing-font list of the entry for `path` in place.
+    /// Returns `false` if no entry belongs to that file.
+    pub fn set_missing_fonts(&self, path: &Path, missing_fonts: Vec<String>) -> Result<bool> {
+        let _lock = write_lock();
+        let mut data = self.load()?;
+        let stored = self.stored_path(path);
+        let Some(entry) = data.episodes.iter_mut().find(|e| e.path == stored) else {
+            return Ok(false);
+        };
+        entry.missing_fonts = missing_fonts;
+        self.save(&data)?;
+        Ok(true)
     }
 
     /// Adds or replaces the entry of an episode. `entry.path` is the real path

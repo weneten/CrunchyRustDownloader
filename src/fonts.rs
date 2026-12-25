@@ -43,6 +43,20 @@ pub struct FontResolution {
     pub missing: Vec<String>,
 }
 
+/// Requested fonts that are not available as the original: missing entirely or
+/// replaced by a metric-compatible look-alike. Sorted, without duplicates.
+pub fn not_original(res: &FontResolution) -> Vec<String> {
+    let mut names: Vec<String> = res
+        .missing
+        .iter()
+        .cloned()
+        .chain(res.fallbacks.iter().map(|(requested, _)| requested.clone()))
+        .collect();
+    names.sort_by_key(|n| n.to_lowercase());
+    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    names
+}
+
 /// Persistent local cache folder for auto-downloaded ASS fonts (next to
 /// `config.toml`, i.e. `~/.config/crdl-rs/fonts` on Linux/macOS or
 /// `%APPDATA%\crdl-rs\fonts` on Windows).
@@ -497,13 +511,13 @@ async fn download_and_cache_font(http: &Client, url: &str, dest: &Path) -> Optio
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::{routing::get, Router};
     use tokio::net::TcpListener;
 
     /// Builds a minimal valid SFNT TrueType font containing a `name` table.
-    fn synthetic_ttf(family: &str) -> Vec<u8> {
+    pub(crate) fn synthetic_ttf(family: &str) -> Vec<u8> {
         let utf16: Vec<u8> = family
             .encode_utf16()
             .flat_map(|u| u.to_be_bytes())

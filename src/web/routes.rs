@@ -80,6 +80,7 @@ pub fn build_router(state: Arc<WebState>) -> Router {
         .route("/api/archive", get(api_archive_list))
         .route("/api/archive/prune", post(api_archive_prune))
         .route("/api/archive/delete", post(api_archive_delete))
+        .route("/api/archive/fonts", post(api_archive_fonts))
         .route("/api/import", post(api_import))
         .route("/api/logs/clear", post(api_logs_clear))
         .route("/api/fs/list", get(api_fs_list))
@@ -889,6 +890,7 @@ async fn api_queue_enqueue(
                 tracks: Default::default(),
                 output: None,
                 error: None,
+                missing_fonts: Vec::new(),
             });
             added += 1;
         }
@@ -1042,6 +1044,7 @@ async fn api_queue_retry_all(State(state): State<Arc<WebState>>) -> ApiResult<Re
                 job.tracks.clear();
                 job.output = None;
                 job.error = None;
+                job.missing_fonts.clear();
                 count += 1;
             }
         }
@@ -1171,6 +1174,7 @@ async fn api_queue_retry(
         job.tracks.clear();
         job.output = None;
         job.error = None;
+        job.missing_fonts.clear();
         if overwrite {
             job.options.overwrite = true;
         }
@@ -2081,6 +2085,7 @@ struct ArchiveEntryView {
     audio: Vec<String>,
     subtitles: Vec<String>,
     cc: Vec<String>,
+    missing_fonts: Vec<String>,
     exists: bool,
 }
 
@@ -2107,6 +2112,7 @@ async fn api_archive_list(State(state): State<Arc<WebState>>) -> ApiResult<Archi
                 audio: entry.audio,
                 subtitles: entry.subtitles,
                 cc: entry.cc,
+                missing_fonts: entry.missing_fonts,
                 exists,
             }
         })
@@ -2506,4 +2512,158 @@ async fn api_fs_mkdir(Json(req): Json<FsMkdirRequest>) -> ApiResult<FsMkdirRespo
     Ok(Json(FsMkdirResponse {
         path: path_string(&path),
     }))
+}
+
+// ---------------------------------------------------------------------------
+// Font repair: add missing subtitle fonts to finished MKVs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct ArchiveFontsRequest {
+    /// Archive paths (as listed by /api/archive) or full file paths to
+    /// repair. Empty: every entry
+    /// with missing fonts, or every existing file when `all` is set.
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    all: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct ArchiveFontsResult {
+    path: String,
+    added: Vec<String>,
+    missing_fonts: Vec<String>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ArchiveFontsResponse {
+    results: Vec<ArchiveFontsResult>,
+}
+
+/// Only one repair at a time: each one rewrites whole MKV files.
+fn font_repair_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+async fn api_archive_fonts(
+    State(state): State<Arc<WebState>>,
+    Json(req): Json<ArchiveFontsRequest>,
+) -> ApiResult<ArchiveFontsResponse> {
+    let Ok(_guard) = font_repair_lock().try_lock() else {
+        return Err(ApiError::bad_request(
+            "A font repair is already running; wait until it has finished.",
+        ));
+    };
+    let config = state.config_snapshot().await;
+    let archive = Archive::new(&config.output_dir_path());
+    let listed = archive.list()?;
+
+    let targets: Vec<ArchiveEntry> = listed
+        .into_iter()
+        .filter(|(_, exists)| *exists)
+        .map(|(entry, _)| entry)
+        .filter(|entry| {
+            if !req.paths.is_empty() {
+                // Accept the archive path as well as the full file path
+                // (queue jobs only know the latter).
+                let stored = entry.path.display().to_string();
+                let resolved = archive.resolve(entry);
+                let canonical = fs::canonicalize(&resolved).ok();
+                req.paths.iter().any(|p| {
+                    *p == stored
+                        || Path::new(p) == resolved
+                        || canonical.is_some() && fs::canonicalize(p).ok() == canonical
+                })
+            } else {
+                req.all || !entry.missing_fonts.is_empty()
+            }
+        })
+        .collect();
+    if targets.is_empty() {
+        return Ok(Json(ArchiveFontsResponse {
+            results: Vec::new(),
+        }));
+    }
+
+    // Files of jobs that are still running must not be rewritten.
+    let busy: HashSet<String> = {
+        let inner = state.inner.lock().await;
+        inner
+            .queue
+            .iter()
+            .filter(|j| matches!(j.status, JobStatus::Running))
+            .filter_map(|j| j.output.clone())
+            .collect()
+    };
+
+    state
+        .log(
+            "info",
+            format!("Font repair: checking {} file(s)...", targets.len()),
+        )
+        .await;
+    let mut results = Vec::new();
+    for entry in targets {
+        let path = archive.resolve(&entry);
+        let shown = entry.path.display().to_string();
+        if busy.contains(&path.display().to_string()) {
+            results.push(ArchiveFontsResult {
+                path: shown,
+                added: Vec::new(),
+                missing_fonts: entry.missing_fonts,
+                error: Some("File is still being downloaded.".into()),
+            });
+            continue;
+        }
+        match crate::fontfix::repair_fonts(&config, &path).await {
+            Ok(report) => {
+                if let Err(e) = archive.set_missing_fonts(&path, report.missing_fonts.clone()) {
+                    state
+                        .log("warn", format!("Could not update the archive: {e}"))
+                        .await;
+                }
+                let mut msg = format!("Font repair: {shown}: ");
+                if report.added.is_empty() {
+                    msg.push_str("no new fonts found");
+                } else {
+                    msg.push_str(&format!("added {}", report.added.join(", ")));
+                }
+                if report.missing_fonts.is_empty() {
+                    msg.push_str("; all fonts present.");
+                } else {
+                    msg.push_str(&format!(
+                        "; still not original: {}.",
+                        report.missing_fonts.join(", ")
+                    ));
+                }
+                let level = if report.missing_fonts.is_empty() {
+                    "info"
+                } else {
+                    "warn"
+                };
+                state.log(level, msg).await;
+                results.push(ArchiveFontsResult {
+                    path: shown,
+                    added: report.added,
+                    missing_fonts: report.missing_fonts,
+                    error: None,
+                });
+            }
+            Err(e) => {
+                state
+                    .log("error", format!("Font repair failed for {shown}: {e}"))
+                    .await;
+                results.push(ArchiveFontsResult {
+                    path: shown,
+                    added: Vec::new(),
+                    missing_fonts: entry.missing_fonts,
+                    error: Some(e.to_string()),
+                });
+            }
+        }
+    }
+    Ok(Json(ArchiveFontsResponse { results }))
 }

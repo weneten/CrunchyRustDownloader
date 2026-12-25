@@ -499,6 +499,7 @@ pub struct WebJob {
     pub tracks: Vec<TrackProgressView>,
     pub output: Option<String>,
     pub error: Option<String>,
+    pub missing_fonts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -516,6 +517,7 @@ pub struct WebJobView {
     pub tracks: Vec<TrackProgressView>,
     pub output: Option<String>,
     pub error: Option<String>,
+    pub missing_fonts: Vec<String>,
     pub video_quality: String,
     pub video_codec: String,
     pub audio_summary: String,
@@ -622,6 +624,7 @@ impl WebJob {
             tracks: self.tracks.clone(),
             output: self.output.clone(),
             error: self.error.clone(),
+            missing_fonts: self.missing_fonts.clone(),
             video_quality: self.options.video_quality.clone(),
             video_codec: self.options.video_codec.as_str().to_string(),
             audio_summary: summarize_langs(&self.options.audio_langs),
@@ -865,6 +868,7 @@ pub async fn run_queue_worker(state: Arc<WebState>) {
         job.tracks.clear();
         job.output = None;
         job.error = None;
+        job.missing_fonts.clear();
         let title = job.display_title();
         NextAction::Run(Box::new(RunJob {
             job_id: job.id,
@@ -1259,12 +1263,16 @@ async fn handle_download_event(state: &Arc<WebState>, job_id: u64, event: Downlo
             }
         }
         DownloadEvent::EpisodeFinished {
-            output, skipped, ..
+            output,
+            skipped,
+            missing_fonts,
+            ..
         } => {
             let updated = {
                 let mut inner = state.inner.lock().await;
                 inner.queue.iter_mut().find(|j| j.id == job_id).map(|job| {
                     job.output = Some(output);
+                    job.missing_fonts = missing_fonts;
                     job.cooldown = 0;
                     if skipped {
                         job.stage = "Skipped (already downloaded)".to_string();
@@ -1492,6 +1500,7 @@ mod tests {
             tracks: Vec::new(),
             output: None,
             error: None,
+            missing_fonts: Vec::new(),
         }
     }
 

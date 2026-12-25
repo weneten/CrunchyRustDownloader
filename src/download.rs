@@ -130,6 +130,8 @@ pub enum DownloadEvent {
         label: String,
         output: String,
         skipped: bool,
+        /// ASS fonts that could not be embedded as the original font.
+        missing_fonts: Vec<String>,
     },
     EpisodeFailed {
         label: String,
@@ -1144,6 +1146,7 @@ impl DownloadEngine {
                 label,
                 output: path.display().to_string(),
                 skipped: true,
+                missing_fonts: Vec::new(),
             });
             return Ok(EpisodeOutcome::Skipped);
         }
@@ -1200,6 +1203,7 @@ impl DownloadEngine {
             };
             match result {
                 Ok(entry) => {
+                    let missing_fonts = entry.missing_fonts.clone();
                     self.record(ArchiveEntry { ids, ..entry });
                     if let Err(e) = std::fs::remove_dir_all(&work_dir) {
                         if e.kind() != std::io::ErrorKind::NotFound {
@@ -1214,6 +1218,7 @@ impl DownloadEngine {
                         label,
                         output: output.display().to_string(),
                         skipped: false,
+                        missing_fonts,
                     });
                     return Ok(EpisodeOutcome::Downloaded);
                 }
@@ -1757,6 +1762,7 @@ impl DownloadEngine {
         };
 
         let mut attachments = self.opts.attachments.clone();
+        let mut missing_fonts: Vec<String> = Vec::new();
         if self.opts.auto_fonts {
             let mut all_font_names: Vec<String> = Vec::new();
             for sub in &sub_inputs {
@@ -1776,16 +1782,19 @@ impl DownloadEngine {
             }
             if !all_font_names.is_empty() {
                 let cache_dir = fonts::font_cache_dir();
+                // Uploaded attachments count as available fonts, too.
+                let search_dirs =
+                    crate::fontfix::font_search_dirs(&self.opts.font_dirs, &self.opts.attachments);
                 let res = fonts::resolve_ass_fonts(
                     self.client.http(),
                     self.client.base_url(),
                     &all_font_names,
-                    &self.opts.font_dirs,
+                    &search_dirs,
                     &cache_dir,
                 )
                 .await;
                 let mut attached_count = 0usize;
-                for font_path in res.attached {
+                for font_path in res.attached.iter().cloned() {
                     if !attachments.contains(&font_path) {
                         attachments.push(font_path);
                         attached_count += 1;
@@ -1815,11 +1824,12 @@ impl DownloadEngine {
                 }
                 if !res.missing.is_empty() {
                     self.log(format!(
-                        "Warning: {label}: ASS font(s) could not be found locally or downloaded: {}. Place .ttf/.otf files in {} or upload them under Settings -> MKV Attachments.",
+                        "Warning: {label}: ASS font(s) could not be found locally or downloaded: {}. Place .ttf/.otf files in {} or upload them under Settings -> MKV Attachments, then use \"Retry fonts\" in the Library to add them without downloading again.",
                         res.missing.join(", "),
                         cache_dir.display()
                     ));
                 }
+                missing_fonts = fonts::not_original(&res);
             }
         }
 
@@ -1881,6 +1891,7 @@ impl DownloadEngine {
             audio: mux_req.audios.iter().map(|a| a.locale.clone()).collect(),
             subtitles: sub_locales(false),
             cc: sub_locales(true),
+            missing_fonts,
         })
     }
 

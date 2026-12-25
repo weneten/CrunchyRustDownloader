@@ -746,3 +746,9 @@ input[type="checkbox"]:indeterminate {
 .folder-status.error { color: var(--red); }
 .folder-tools { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
 .folder-tools form { flex: 1 1 260px; }
+
+/* Missing subtitle fonts */
+.font-warning { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 8px; padding: 8px 10px; border: 1px solid var(--amber); border-radius: var(--r-sm); background: var(--amber-soft); color: var(--amber); font-size: 13px; }
+.font-warning-text { flex: 1 1 280px; min-width: 0; overflow-wrap: anywhere; }
+.font-warning-text strong { color: var(--text); font-weight: 600; }
+.font-warning .btn { flex: none; }
