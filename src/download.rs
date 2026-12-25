@@ -617,6 +617,8 @@ pub struct DownloadEngine {
     bars: MultiProgress,
     /// A playback request is running whose stream is not known yet.
     opening_stream: AtomicBool,
+    /// Series poster URL per series id (`None`: the series has none), fetched once per run.
+    series_posters: tokio::sync::Mutex<std::collections::HashMap<String, Option<String>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -700,6 +702,7 @@ impl DownloadEngine {
             archive: Archive::new(&opts.output_dir),
             bars: MultiProgress::new(),
             opening_stream: AtomicBool::new(false),
+            series_posters: Default::default(),
             opts,
         })
     }
@@ -1725,40 +1728,28 @@ impl DownloadEngine {
             Vec::new()
         };
 
-        let cover: Option<PathBuf> = if self.opts.embed_cover
-            && !info.thumbnail_url.trim().is_empty()
-        {
-            let ext = infer_image_ext(&info.thumbnail_url);
-            let cover_path = work_dir.join(format!("cover.{ext}"));
-            match self
-                .fetch_media_bytes_with_retry(&info.thumbnail_url, "Cover art")
-                .await
-            {
-                Ok(bytes) if !bytes.is_empty() => {
-                    match tokio::fs::write(&cover_path, &bytes).await {
-                        Ok(()) => Some(cover_path),
-                        Err(e) => {
-                            self.log(format!(
-                                "Warning: could not write cover art {}: {e}",
-                                cover_path.display()
-                            ));
-                            None
-                        }
-                    }
+        // Poster as `cover`, the episode still as `cover_land`; without a poster the
+        // still is the cover, as before.
+        let (cover, cover_land) = if self.opts.embed_cover {
+            let poster = match self.series_poster_url(&info.series_id, label).await {
+                Some(url) => {
+                    self.fetch_image(&url, work_dir, "poster", "Series poster")
+                        .await
                 }
-                Ok(_) => {
-                    self.log("Warning: cover art response was empty; continuing without cover.");
-                    None
-                }
-                Err(e) => {
-                    self.log(format!(
-                        "Warning: could not download cover art ({e}); continuing without cover."
-                    ));
-                    None
-                }
+                None => None,
+            };
+            let still = if info.thumbnail_url.trim().is_empty() {
+                None
+            } else {
+                self.fetch_image(&info.thumbnail_url, work_dir, "still", "Cover art")
+                    .await
+            };
+            match poster {
+                Some(poster) => (Some(poster), still),
+                None => (still, None),
             }
         } else {
-            None
+            (None, None)
         };
 
         let mut attachments = self.opts.attachments.clone();
@@ -1871,6 +1862,7 @@ impl DownloadEngine {
                 description: info.description.clone(),
                 season_number: info.season_number,
                 episode_number: info.episode_number,
+                air_date: info.air_date.clone(),
             },
             attachments,
             track_name_lang: self.opts.track_name_lang,
@@ -1899,7 +1891,15 @@ impl DownloadEngine {
                 .join(", "),
             output.display()
         ));
-        mux::mux_episode_with_extras(&mux_req, &MuxExtras { chapters, cover }).await?;
+        mux::mux_episode_with_extras(
+            &mux_req,
+            &MuxExtras {
+                chapters,
+                cover,
+                cover_land,
+            },
+        )
+        .await?;
         let sub_locales = |cc: bool| {
             let mut seen = Vec::new();
             for s in mux_req.subtitles.iter().filter(|s| s.is_cc == cc) {
@@ -2434,6 +2434,65 @@ impl DownloadEngine {
         }
     }
 
+    /// The series poster URL, asked once per series and run (one small CMS request).
+    async fn series_poster_url(&self, series_id: &str, label: &str) -> Option<String> {
+        if series_id.trim().is_empty() {
+            return None;
+        }
+        let mut cache = self.series_posters.lock().await;
+        if let Some(url) = cache.get(series_id) {
+            return url.clone();
+        }
+        let url = match self
+            .client
+            .series_poster_url(series_id, &self.locale_param())
+            .await
+        {
+            Ok(url) => url,
+            Err(e) => {
+                self.verbose(format!("{label}: series poster unavailable: {e}"));
+                None
+            }
+        };
+        cache.insert(series_id.to_string(), url.clone());
+        url
+    }
+
+    /// Downloads an image into `work_dir/<name>.<ext>`; a failure only costs the image.
+    async fn fetch_image(
+        &self,
+        url: &str,
+        work_dir: &Path,
+        name: &str,
+        what: &str,
+    ) -> Option<PathBuf> {
+        let path = work_dir.join(format!("{name}.{}", infer_image_ext(url)));
+        match self.fetch_media_bytes_with_retry(url, what).await {
+            Ok(bytes) if !bytes.is_empty() => match tokio::fs::write(&path, &bytes).await {
+                Ok(()) => Some(path),
+                Err(e) => {
+                    self.log(format!(
+                        "Warning: could not write {what} {}: {e}",
+                        path.display()
+                    ));
+                    None
+                }
+            },
+            Ok(_) => {
+                self.log(format!(
+                    "Warning: {what} response was empty; continuing without it."
+                ));
+                None
+            }
+            Err(e) => {
+                self.log(format!(
+                    "Warning: could not download {what} ({e}); continuing without it."
+                ));
+                None
+            }
+        }
+    }
+
     async fn fetch_media_bytes_with_retry(&self, url: &str, what: &str) -> Result<Vec<u8>> {
         let max_attempts = self.opts.max_retries.max(2) + 1;
         let mut saw_rate_limit = false;
@@ -2648,6 +2707,11 @@ fn merge_episode_info(primary: EpisodeInfo, fallback: EpisodeInfo) -> EpisodeInf
             fallback.thumbnail_url
         } else {
             primary.thumbnail_url
+        },
+        air_date: if primary.air_date.trim().is_empty() {
+            fallback.air_date
+        } else {
+            primary.air_date
         },
     }
 }

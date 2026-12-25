@@ -49,6 +49,8 @@ pub struct EpisodeMetadata {
     pub description: String,
     pub season_number: i32,
     pub episode_number: EpisodeNumber,
+    /// Original air date (RFC 3339 or `YYYY-MM-DD`); written as the date tag.
+    pub air_date: String,
 }
 
 #[derive(Debug, Clone)]
@@ -73,7 +75,10 @@ pub struct Chapter {
 #[derive(Debug, Clone, Default)]
 pub struct MuxExtras {
     pub chapters: Vec<Chapter>,
+    /// Attached as `cover.<ext>`: the series poster, or the episode still if there is none.
     pub cover: Option<PathBuf>,
+    /// Attached as `cover_land.<ext>` (Matroska's landscape cover): the episode still.
+    pub cover_land: Option<PathBuf>,
 }
 
 /// Locates FFmpeg (explicitly configured or in `PATH`) and returns an
@@ -148,19 +153,17 @@ pub fn attachment_mimetype(path: &Path) -> &'static str {
     }
 }
 
-fn cover_filename(path: &Path) -> String {
-    match path
+fn cover_filename(path: &Path, base: &str) -> String {
+    let ext = match path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
         .as_deref()
     {
-        Some("jpg" | "jpeg") => "cover.jpg".to_string(),
-        Some("png") => "cover.png".to_string(),
-        Some("webp") => "cover.webp".to_string(),
-        Some(ext) if !ext.is_empty() => format!("cover.{ext}"),
-        _ => "cover.jpg".to_string(),
-    }
+        Some("jpg" | "jpeg") | None | Some("") => "jpg".to_string(),
+        Some(ext) => ext.to_string(),
+    };
+    format!("{base}.{ext}")
 }
 
 fn escape_ffmetadata(value: &str) -> String {
@@ -395,6 +398,7 @@ pub fn build_ffmpeg_args_with_extras(
     global("episode_sort", &meta.episode_number.to_string());
     global("description", &meta.description);
     global("synopsis", &meta.description);
+    global("date", meta.air_date.get(..10).unwrap_or(&meta.air_date));
     global("series_id", &meta.series_id);
     global("season_id", &meta.season_id);
     global("episode_id", &meta.episode_id);
@@ -416,8 +420,12 @@ pub fn build_ffmpeg_args_with_extras(
         push(&mut args, format!("filename={name}"));
     }
 
-    if let Some(cover_path) = &extras.cover {
-        let idx = req.attachments.len();
+    let covers = [(&extras.cover, "cover"), (&extras.cover_land, "cover_land")];
+    let covers = covers
+        .iter()
+        .filter_map(|(path, base)| path.as_ref().map(|p| (p, *base)));
+    for (idx, (cover_path, base)) in covers.enumerate() {
+        let idx = req.attachments.len() + idx;
         push(&mut args, "-attach");
         push(&mut args, cover_path.as_os_str());
         push(&mut args, format!("-metadata:s:t:{idx}"));
@@ -428,7 +436,7 @@ pub fn build_ffmpeg_args_with_extras(
         push(&mut args, format!("-metadata:s:t:{idx}"));
         push(
             &mut args,
-            format!("filename={}", cover_filename(cover_path)),
+            format!("filename={}", cover_filename(cover_path, base)),
         );
     }
 
@@ -486,7 +494,7 @@ pub async fn mux_episode_with_extras(req: &MuxRequest, extras: &MuxExtras) -> Re
             )));
         }
     }
-    if let Some(cover) = &extras.cover {
+    for cover in extras.cover.iter().chain(&extras.cover_land) {
         if !cover.is_file() {
             return Err(CrdlError::InvalidInput(format!(
                 "Cover image {} does not exist or is not a file",
@@ -1133,6 +1141,7 @@ mod tests {
                 description: "Description".into(),
                 season_number: 2,
                 episode_number: 5.into(),
+                air_date: "2024-01-07T00:00:00Z".into(),
             },
             attachments: vec![PathBuf::from("/tmp/font.ttf")],
             track_name_lang: TrackNameLang::English,
@@ -1333,6 +1342,7 @@ mod tests {
                 end_ms: 1_000,
             }],
             cover: Some(PathBuf::from("/tmp/poster.jpeg")),
+            cover_land: Some(PathBuf::from("/tmp/still.webp")),
         };
         let args: Vec<String> =
             build_ffmpeg_args_with_extras(&req, &extras, Some(Path::new("/tmp/chapters.ffmeta")))
@@ -1348,6 +1358,9 @@ mod tests {
         // Existing attachment is index 0; cover attachment is index 1.
         assert!(joined.contains("-attach /tmp/font.ttf -metadata:s:t:0 mimetype=application/x-truetype-font -metadata:s:t:0 filename=font.ttf"));
         assert!(joined.contains("-attach /tmp/poster.jpeg -metadata:s:t:1 mimetype=image/jpeg -metadata:s:t:1 filename=cover.jpg"));
+        assert!(joined.contains("-attach /tmp/still.webp -metadata:s:t:2 mimetype=image/webp -metadata:s:t:2 filename=cover_land.webp"));
+        // The air date is written as the date tag, without the time.
+        assert!(joined.contains("-metadata:g date=2024-01-07 "));
     }
 
     #[test]
@@ -1575,6 +1588,7 @@ mod tests {
                 },
             ],
             cover: Some(cover),
+            cover_land: None,
         };
 
         mux_episode_with_extras(&req, &extras).await.unwrap();

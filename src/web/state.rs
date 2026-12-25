@@ -1511,7 +1511,10 @@ mod tests {
         job.episode.season_number = 1;
         job.episode.episode_number = "6".parse().unwrap();
         job.episode.title = "The Real Hunt Begins".into();
-        assert_eq!(job.display_title(), "Solo Leveling - S01E06 - The Real Hunt Begins");
+        assert_eq!(
+            job.display_title(),
+            "Solo Leveling - S01E06 - The Real Hunt Begins"
+        );
         job.episode.title.clear();
         assert_eq!(job.display_title(), "Solo Leveling - S01E06");
     }

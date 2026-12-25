@@ -135,6 +135,8 @@ pub struct EpisodeInfo {
     pub closed_captions_available: bool,
     pub availability_starts: String,
     pub thumbnail_url: String,
+    /// Original air date (`episode_air_date`, RFC 3339), empty if unknown.
+    pub air_date: String,
 }
 
 impl EpisodeInfo {
@@ -267,6 +269,10 @@ impl RawImages {
             .or_else(|| self.poster_wide.as_deref().and_then(Self::pick_largest))
     }
 
+    fn poster_tall_url(&self) -> Option<String> {
+        self.poster_tall.as_deref().and_then(Self::pick_largest)
+    }
+
     fn pick_largest(groups: &[Vec<RawImageEntry>]) -> Option<String> {
         groups
             .iter()
@@ -310,6 +316,8 @@ struct RawEpisodeMetadata {
     #[serde(default)]
     availability_starts: Option<String>,
     #[serde(default)]
+    episode_air_date: Option<String>,
+    #[serde(default)]
     images: Option<RawImages>,
 }
 
@@ -350,9 +358,17 @@ struct RawEpisode {
     #[serde(default)]
     availability_starts: Option<String>,
     #[serde(default)]
+    episode_air_date: Option<String>,
+    #[serde(default)]
     images: Option<RawImages>,
     #[serde(default)]
     episode_metadata: Option<RawEpisodeMetadata>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct RawSeries {
+    #[serde(default)]
+    images: Option<RawImages>,
 }
 
 impl RawEpisode {
@@ -411,6 +427,10 @@ impl RawEpisode {
                 .or(meta.availability_starts)
                 .unwrap_or_default(),
             thumbnail_url,
+            air_date: self
+                .episode_air_date
+                .or(meta.episode_air_date)
+                .unwrap_or_default(),
         }
     }
 }
@@ -999,6 +1019,18 @@ impl CrunchyrollClient {
             info.episode_number = info.episode_number.shifted_down(season_offset(&season));
         }
         Ok(info)
+    }
+
+    /// The series' tall poster (largest size), if Crunchyroll has one.
+    pub async fn series_poster_url(&self, series_id: &str, locale: &str) -> Result<Option<String>> {
+        let path = format!("content/v2/cms/series/{series_id}");
+        let response: DataResponse<RawSeries> = self.get_json(&path, &[("locale", locale)]).await?;
+        Ok(response
+            .data
+            .into_iter()
+            .next()
+            .and_then(|s| s.images)
+            .and_then(|images| images.poster_tall_url()))
     }
 
     /// Searches the Crunchyroll catalog for series and episodes.
