@@ -170,7 +170,12 @@ pub fn metric_fallback_families(font_name: &str) -> &'static [&'static str] {
     }
 }
 
-/// Extracts `.ttf` / `.otf` download URLs from a Google Fonts CSS2 response.
+/// Extracts TrueType/OpenType download URLs from a Google Fonts CSS2 response.
+///
+/// A URL counts if its path ends in `.ttf`/`.otf` or if its `src` declares
+/// `format('truetype')`/`format('opentype')`. The latter matters for licensed
+/// families (e.g. Tahoma), which Google serves from extension-less
+/// `fonts.gstatic.com/l/font?kit=...` URLs. WOFF/WOFF2 sources are skipped.
 pub fn parse_google_fonts_css_urls(css: &str) -> Vec<String> {
     let mut urls = Vec::new();
     let mut seen = HashSet::new();
@@ -181,20 +186,54 @@ pub fn parse_google_fonts_css_urls(css: &str) -> Vec<String> {
             break;
         };
         let raw = after[..end].trim().trim_matches(['"', '\'']);
+        rest = &after[end + 1..];
+
+        // The `format(...)` hint belongs to this url() if it follows before
+        // the next source (`,`) or the end of the declaration (`;`).
+        let decl_end = rest.find([',', ';', '}']).unwrap_or(rest.len());
+        let hint = rest[..decl_end].to_ascii_lowercase();
+        let declared_sfnt = hint.contains("format('truetype')")
+            || hint.contains("format(\"truetype\")")
+            || hint.contains("format('opentype')")
+            || hint.contains("format(\"opentype\")");
+
         let lower_path = raw
             .split(['?', '#'])
             .next()
             .unwrap_or(raw)
             .to_ascii_lowercase();
+        let sfnt_extension = lower_path.ends_with(".ttf") || lower_path.ends_with(".otf");
+        let web_format = lower_path.ends_with(".woff") || lower_path.ends_with(".woff2");
+
         if (raw.starts_with("https://") || raw.starts_with("http://"))
-            && (lower_path.ends_with(".ttf") || lower_path.ends_with(".otf"))
+            && (sfnt_extension || (declared_sfnt && !web_format))
             && seen.insert(raw.to_string())
         {
             urls.push(raw.to_string());
         }
-        rest = &after[end + 1..];
     }
     urls
+}
+
+/// ASS styles often name a single face (`"Tahoma Bold"`), while Google Fonts
+/// only knows the family (`"Tahoma"`). Returns the family without a trailing
+/// style word, or `None` if the name has no such suffix.
+pub fn strip_font_style_suffix(font_name: &str) -> Option<&str> {
+    const STYLES: &[&str] = &[
+        " bold italic",
+        " bold oblique",
+        " italic",
+        " oblique",
+        " bold",
+        " regular",
+    ];
+    let lower = font_name.trim().to_ascii_lowercase();
+    STYLES.iter().find_map(|style| {
+        lower
+            .ends_with(style)
+            .then(|| font_name.trim()[..lower.len() - style.len()].trim_end())
+            .filter(|family| !family.is_empty())
+    })
 }
 
 /// Resolves all fonts referenced by ASS subtitles:
@@ -358,6 +397,18 @@ async fn fetch_from_crunchyroll_cdn(
 }
 
 async fn fetch_from_google_fonts(http: &Client, font_name: &str, cache_dir: &Path) -> Vec<PathBuf> {
+    let saved = fetch_google_family(http, font_name, cache_dir).await;
+    if !saved.is_empty() {
+        return saved;
+    }
+    // "Tahoma Bold" -> family "Tahoma" (all weights/styles are requested).
+    match strip_font_style_suffix(font_name) {
+        Some(family) => fetch_google_family(http, family, cache_dir).await,
+        None => saved,
+    }
+}
+
+async fn fetch_google_family(http: &Client, font_name: &str, cache_dir: &Path) -> Vec<PathBuf> {
     let cleaned = font_name.trim();
     if cleaned.is_empty() || cleaned.len() > 80 {
         return Vec::new();
@@ -406,6 +457,12 @@ async fn fetch_from_google_fonts(http: &Client, font_name: &str, cache_dir: &Pat
             .filter(|e| e.eq_ignore_ascii_case("otf"))
             .unwrap_or("ttf");
         let dest = cache_dir.join(format!("{safe_base}_{idx}.{ext}"));
+        if let Ok(bytes) = tokio::fs::read(&dest).await {
+            if is_valid_sfnt_bytes(&bytes) {
+                saved.push(dest);
+                continue;
+            }
+        }
         if let Some(path) = download_and_cache_font(http, &url, &dest).await {
             saved.push(path);
         }
@@ -512,6 +569,52 @@ mod tests {
                 "https://fonts.gstatic.com/s/roboto/v30/bold.ttf",
             ]
         );
+    }
+
+    #[test]
+    fn parses_licensed_google_fonts_kit_urls_by_declared_format() {
+        let css = r#"
+        @font-face {
+          font-family: 'Tahoma';
+          font-weight: 400;
+          src: url(https://fonts.gstatic.com/l/font?kit=AAA&skey=1&v=v18) format('truetype');
+        }
+        @font-face {
+          font-family: 'Tahoma';
+          font-weight: 700;
+          src: url(https://fonts.gstatic.com/l/font?kit=BBB&skey=2&v=v18) format("truetype");
+        }
+        @font-face {
+          src: url(https://fonts.gstatic.com/l/font?kit=CCC) format('woff2');
+        }
+        @font-face {
+          src: url(https://fonts.gstatic.com/s/x/v1/a.woff2) format('truetype');
+        }
+        "#;
+        assert_eq!(
+            parse_google_fonts_css_urls(css),
+            vec![
+                "https://fonts.gstatic.com/l/font?kit=AAA&skey=1&v=v18",
+                "https://fonts.gstatic.com/l/font?kit=BBB&skey=2&v=v18",
+            ]
+        );
+    }
+
+    #[test]
+    fn strips_style_suffix_from_face_names() {
+        assert_eq!(strip_font_style_suffix("Tahoma Bold"), Some("Tahoma"));
+        assert_eq!(strip_font_style_suffix("Arial Bold Italic"), Some("Arial"));
+        assert_eq!(
+            strip_font_style_suffix("Trebuchet MS italic"),
+            Some("Trebuchet MS")
+        );
+        assert_eq!(
+            strip_font_style_suffix("Noto Sans Regular"),
+            Some("Noto Sans")
+        );
+        assert_eq!(strip_font_style_suffix("Tahoma"), None);
+        assert_eq!(strip_font_style_suffix("Bold"), None);
+        assert_eq!(strip_font_style_suffix("Comic Sans MS"), None);
     }
 
     #[tokio::test]

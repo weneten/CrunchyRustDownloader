@@ -451,6 +451,12 @@ services:
       - /path/to/your/disk:/path/to/your/disk
 ```
 
+The image includes Microsoft's Core Fonts (Arial, Trebuchet MS, Comic Sans MS,
+Times New Roman, Georgia, Verdana, Impact, ...), which Crunchyroll uses for its
+ASS subtitles, so the original fonts are attached instead of fallbacks.
+Building the image accepts the Microsoft Core Fonts EULA; to leave them out,
+build with `docker compose build --build-arg MS_CORE_FONTS=false`.
+
 CLI commands work too:
 
 ```sh
