@@ -346,6 +346,9 @@
       renderLogs();
       updateTopbarStatus();
       syncBrowseQueuedFlags();
+      // The Library badge shows the archive size from the start, not only
+      // after the Library tab was opened once.
+      loadArchive();
 
       if (!isReconnect && data.initial_url) {
         $('#discover-input').value = data.initial_url;
@@ -417,6 +420,7 @@
         case 'job_updated': {
           if (msg.job && msg.job.id !== undefined) {
             const idx = state.queue.findIndex((j) => j.id === msg.job.id);
+            const wasDone = idx >= 0 && state.queue[idx].status === 'done';
             if (idx >= 0) {
               state.queue[idx] = msg.job;
             } else {
@@ -424,6 +428,9 @@
             }
             if (msg.job.status === 'done' && state.browseData) {
               markEpisodeArchivedInBrowse(msg.job.episode_id);
+            }
+            if (msg.job.status === 'done' && !wasDone) {
+              scheduleArchiveReload();
             }
             renderQueue();
             updateTopbarStatus();
@@ -1760,6 +1767,14 @@
   // =========================================================================
   // Tab 3: Library / Archive & MKV Import
   // =========================================================================
+
+  // A finished episode lands in the archive; reload it once, a moment later,
+  // so a burst of job updates causes one request.
+  let archiveReloadTimer = null;
+  function scheduleArchiveReload() {
+    clearTimeout(archiveReloadTimer);
+    archiveReloadTimer = setTimeout(loadArchive, 1500);
+  }
 
   async function loadArchive() {
     try {
