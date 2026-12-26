@@ -838,17 +838,17 @@ impl DownloadEngine {
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T>> + Send,
     {
-        let mut attempt = 0u32;
+        let mut retry = RateLimitRetry::default();
         loop {
             match op().await {
                 Ok(value) => return Ok(value),
                 Err(err) if err.is_rate_limit() => {
-                    if attempt >= self.opts.max_retries {
+                    let Some(wait) =
+                        retry.next_wait(self.opts.cooldown, self.opts.max_retries, &err)
+                    else {
                         return Err(err);
-                    }
-                    let wait = cooldown_wait(self.opts.cooldown, attempt, &err);
-                    self.wait_cooldown(label, attempt, wait, &err).await;
-                    attempt += 1;
+                    };
+                    self.wait_cooldown(label, retry.tries - 1, wait, &err).await;
                 }
                 Err(err) => return Err(err),
             }
@@ -1181,7 +1181,7 @@ impl DownloadEngine {
         let state = StateStore::new(state);
 
         let _reservation = reservation;
-        let mut attempt = 0u32;
+        let mut retry = RateLimitRetry::default();
         let mut prepared = PreparedEpisode::default();
         loop {
             if prepared.gate.is_none() && !prepared.complete {
@@ -1228,25 +1228,25 @@ impl DownloadEngine {
                 Err(err) if err.is_rate_limit() => {
                     if prepared.opened() > opened_before {
                         // The previous wait helped, so this is a new limit.
-                        attempt = 0;
+                        retry = RateLimitRetry::default();
                     }
-                    if attempt >= self.opts.max_retries {
+                    let Some(wait) =
+                        retry.next_wait(self.opts.cooldown, self.opts.max_retries, &err)
+                    else {
                         self.log(format!(
                             "{label}: rate/stream limit persisted after {} attempts: {err}",
-                            attempt + 1
+                            retry.tries + 1
                         ));
                         self.emit(DownloadEvent::EpisodeFailed {
                             label,
                             error: err.to_string(),
                         });
                         return Err(err);
-                    }
-                    let wait = cooldown_wait(self.opts.cooldown, attempt, &err);
+                    };
                     tokio::select! {
-                        () = self.wait_cooldown(&label, attempt, wait, &err) => {}
+                        () = self.wait_cooldown(&label, retry.tries - 1, wait, &err) => {}
                         () = self.cancelled() => return Err(CrdlError::Cancelled),
                     }
-                    attempt += 1;
                 }
                 Err(CrdlError::Download(cause)) if opened_before > 0 => {
                     // The media URLs from before the cooldown may have expired.
@@ -3010,6 +3010,42 @@ pub fn match_locale(available: &[String], wanted: &str) -> Option<String> {
     canonical_locale(available, wanted)
 }
 
+/// Most time one episode may spend in waits the server asked for (`Retry-After`).
+const MAX_SERVER_DIRECTED_WAIT: Duration = Duration::from_secs(48 * 60 * 60);
+
+/// Retry bookkeeping for rate/stream limits. Waits the server asked for do not
+/// use up `max_retries`: the server said when to come back, so trying then is
+/// no failed attempt (a multi-hour limit used to burn all attempts on 1 h
+/// waits). They only end once [`MAX_SERVER_DIRECTED_WAIT`] is spent.
+#[derive(Debug, Default)]
+struct RateLimitRetry {
+    /// Waits without a server-requested time; drives the doubling backoff.
+    attempt: u32,
+    /// All waits so far.
+    tries: u32,
+    server_waited: Duration,
+}
+
+impl RateLimitRetry {
+    /// The wait before the next try, or `None` once retrying is pointless.
+    fn next_wait(&mut self, base: Duration, max_retries: u32, err: &CrdlError) -> Option<Duration> {
+        let wait = cooldown_wait(base, self.attempt, err);
+        if err.retry_after().is_some() {
+            if self.server_waited + wait > MAX_SERVER_DIRECTED_WAIT {
+                return None;
+            }
+            self.server_waited += wait;
+        } else {
+            if self.attempt >= max_retries {
+                return None;
+            }
+            self.attempt += 1;
+        }
+        self.tries += 1;
+        Some(wait)
+    }
+}
+
 /// Wait time before retrying after a rate/stream limit: the configured
 /// cooldown doubled per attempt, but never shorter than a `Retry-After` the
 /// server sent.
@@ -3043,6 +3079,33 @@ mod tests {
 
         let stream = CrdlError::StreamLimit("TOO_MANY_ACTIVE_STREAMS".into());
         assert_eq!(cooldown_wait(base, 1, &stream), Duration::from_secs(120));
+    }
+
+    #[test]
+    fn server_directed_waits_do_not_use_up_retries() {
+        let base = Duration::from_secs(60);
+        let hour = Duration::from_secs(3600);
+        let server = CrdlError::RateLimited("4294".into(), Some(hour));
+        let mut retry = RateLimitRetry::default();
+        // Far more than max_retries (5) server-directed hourly waits are allowed …
+        for _ in 0..20 {
+            assert_eq!(retry.next_wait(base, 5, &server), Some(hour));
+        }
+        assert_eq!(retry.attempt, 0);
+        // … until the 48 h budget is spent.
+        for _ in 20..48 {
+            assert!(retry.next_wait(base, 5, &server).is_some());
+        }
+        assert_eq!(retry.next_wait(base, 5, &server), None);
+
+        // Without a server time, max_retries still ends it.
+        let plain = CrdlError::rate_limited("HTTP 429");
+        let mut retry = RateLimitRetry::default();
+        for i in 0..5 {
+            assert_eq!(retry.next_wait(base, 5, &plain), Some(base * (1 << i)));
+        }
+        assert_eq!(retry.next_wait(base, 5, &plain), None);
+        assert_eq!(retry.tries, 5);
     }
 
     fn strings(items: &[&str]) -> Vec<String> {

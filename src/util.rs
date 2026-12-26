@@ -1041,8 +1041,9 @@ pub fn parse_iso8601_duration(input: &str) -> Option<f64> {
 }
 
 /// Upper bound for a server-requested `Retry-After`, so that a broken or
-/// hostile header cannot stall the queue for days.
-pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
+/// hostile header cannot stall the queue for days. Crunchyroll's longer limits
+/// ask for several hours, so this must not be shorter than a day.
+pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Parses a `Retry-After` header value: either delay seconds (`"120"`) or an
 /// HTTP date (`"Wed, 21 Oct 2026 07:28:00 GMT"`), relative to `now`.

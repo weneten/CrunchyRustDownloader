@@ -369,8 +369,11 @@ fn parse_face(data: &[u8], font_offset: usize) -> Option<SfntFace> {
         }
     }
     // Some web/licensed fonts leave the family name empty (e.g. Google's
-    // Tahoma); derive it from the full name then.
-    for full in &full_raw {
+    // Tahoma); derive it from the full name then. Only then: a localized full
+    // name such as "Trebuchet MS Fett" (German for Bold) is no family of its
+    // own, it names the bold face.
+    let family_known = !face.families.is_empty();
+    for full in full_raw.iter().filter(|_| !family_known) {
         let family = strip_font_style_suffix(full).unwrap_or(full);
         face.families.insert(font_key(family));
     }
@@ -563,6 +566,21 @@ Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour,
     }
 
     #[test]
+    fn localized_full_name_is_a_face_not_a_family() {
+        // Microsoft's Trebuchet Bold carries "Trebuchet MS Fett" as its German full name.
+        let font = synthetic_face_font_with_full_names(
+            "Trebuchet MS",
+            &["Trebuchet MS Bold", "Trebuchet MS Fett"],
+            700,
+        );
+        let faces = read_sfnt_faces_from_bytes(&font);
+        assert_eq!(faces.len(), 1);
+        assert!(!faces[0].families.contains("trebuchetmsfett"));
+        let gaps = face_gaps(&[FaceRequest::regular("Trebuchet MS Fett")], &faces);
+        assert!(gaps.is_empty(), "{gaps:?}");
+    }
+
+    #[test]
     fn classifies_face_gaps() {
         let reqs = |list: &[(&str, bool, bool)]| -> Vec<FaceRequest> {
             list.iter()
@@ -610,19 +628,36 @@ Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour,
         weight: u16,
         selection: u16,
     ) -> Vec<u8> {
+        synthetic_font(family, &[full], weight, selection)
+    }
+
+    /// A bold (`weight`) face with several full names (name ID 4), as in
+    /// fonts that carry localized names.
+    fn synthetic_face_font_with_full_names(family: &str, fulls: &[&str], weight: u16) -> Vec<u8> {
+        synthetic_font(family, fulls, weight, 1 << 5)
+    }
+
+    fn synthetic_font(family: &str, fulls: &[&str], weight: u16, selection: u16) -> Vec<u8> {
         let enc = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(|u| u.to_be_bytes()).collect() };
-        let (fam, ful) = (enc(family), enc(full));
+        let mut records: Vec<(u16, u16, Vec<u8>)> = vec![(0x0409, 1, enc(family))];
+        let langs = [0x0409u16, 0x0407, 0x040c, 0x0410];
+        for (i, full) in fulls.iter().enumerate() {
+            records.push((langs[i % langs.len()], 4, enc(full)));
+        }
         let mut name = Vec::new();
         name.extend_from_slice(&0u16.to_be_bytes());
-        name.extend_from_slice(&2u16.to_be_bytes());
-        name.extend_from_slice(&(6u16 + 2 * 12).to_be_bytes());
-        for (id, len, off) in [(1u16, fam.len(), 0usize), (4u16, ful.len(), fam.len())] {
-            for v in [3u16, 1, 0x0409, id, len as u16, off as u16] {
+        name.extend_from_slice(&(records.len() as u16).to_be_bytes());
+        name.extend_from_slice(&(6u16 + 12 * records.len() as u16).to_be_bytes());
+        let mut off = 0usize;
+        for (lang, id, data) in &records {
+            for v in [3u16, 1, *lang, *id, data.len() as u16, off as u16] {
                 name.extend_from_slice(&v.to_be_bytes());
             }
+            off += data.len();
         }
-        name.extend_from_slice(&fam);
-        name.extend_from_slice(&ful);
+        for (_, _, data) in &records {
+            name.extend_from_slice(data);
+        }
 
         let mut os2 = vec![0u8; 78];
         os2[4..6].copy_from_slice(&weight.to_be_bytes());
