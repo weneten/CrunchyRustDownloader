@@ -9,6 +9,7 @@ pub mod error;
 pub mod fontfaces;
 pub mod fontfix;
 pub mod fonts;
+pub mod fonttypos;
 pub mod manifest;
 pub mod mux;
 pub mod util;

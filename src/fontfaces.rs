@@ -288,6 +288,8 @@ pub struct SfntFace {
     pub families: HashSet<String>,
     /// Normalised full and PostScript names (name IDs 4 and 6).
     pub full_names: HashSet<String>,
+    /// Family and full names as written in the file (name IDs 1, 4, 16, 21).
+    pub names: Vec<String>,
     pub bold: bool,
     pub italic: bool,
 }
@@ -355,6 +357,9 @@ fn parse_face(data: &[u8], font_offset: usize) -> Option<SfntFace> {
         let value = value.trim_matches(|c: char| c == '\0' || c.is_whitespace());
         if value.is_empty() {
             continue;
+        }
+        if name_id != 6 && !face.names.iter().any(|n| n == value) {
+            face.names.push(value.to_string());
         }
         match name_id {
             4 | 6 => {
@@ -562,6 +567,7 @@ Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour,
             full_names: [font_key(full)].into_iter().collect(),
             bold,
             italic,
+            ..Default::default()
         }
     }
 

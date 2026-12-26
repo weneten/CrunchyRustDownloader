@@ -37,6 +37,8 @@ pub struct FontRepairReport {
     /// File names of embedded fonts that were swapped for a different local
     /// version (e.g. a newly uploaded, complete font file).
     pub replaced: Vec<String>,
+    /// Font name typos corrected in the subtitles, as `"wrong" -> "right"`.
+    pub corrected: Vec<String>,
     /// Fonts that are still not available as the original (see
     /// [`fonts::not_original`]).
     pub missing_fonts: Vec<String>,
@@ -64,17 +66,35 @@ struct MkvStreams {
     attachment_streams: Vec<u64>,
     /// Stored file name per attachment stream index.
     attachment_files: HashMap<u64, String>,
+    /// Number of streams of all kinds.
+    stream_count: u64,
+    /// FFmpeg `-disposition` value per ASS stream index (`default+forced`, `0`).
+    ass_dispositions: HashMap<u64, String>,
 }
 
 fn parse_streams(probe: &Value) -> MkvStreams {
     let mut out = MkvStreams::default();
     for stream in probe["streams"].as_array().into_iter().flatten() {
+        out.stream_count += 1;
         let codec_type = stream["codec_type"].as_str().unwrap_or_default();
         let codec_name = stream["codec_name"].as_str().unwrap_or_default();
         match codec_type {
             "subtitle" if matches!(codec_name, "ass" | "ssa") => {
                 if let Some(index) = stream["index"].as_u64() {
                     out.ass_streams.push(index);
+                    let flags: Vec<&str> = stream["disposition"]
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .filter(|(_, v)| v.as_i64() == Some(1))
+                        .map(|(k, _)| k.as_str())
+                        .collect();
+                    let value = if flags.is_empty() {
+                        "0".to_string()
+                    } else {
+                        flags.join("+")
+                    };
+                    out.ass_dispositions.insert(index, value);
                 }
             }
             "attachment" => {
@@ -419,9 +439,51 @@ pub async fn repair_fonts(config: &Config, mkv: &Path) -> Result<FontRepairRepor
     for file in &new_files {
         available.extend(read_sfnt_faces(file));
     }
-    let missing_fonts = not_original(&requested, &faces, &available);
+    let mut missing_fonts = not_original(&requested, &faces, &available);
 
-    if new_files.is_empty() && replacements.is_empty() {
+    // Names one typo away from an available font ("Trebuchet MS Bo9ld") are
+    // corrected in the subtitle tracks, which are then swapped in the remux.
+    let fixes = crate::fonttypos::typo_fixes(
+        &uncovered_names(&requested, &available),
+        &crate::fonttypos::display_names(&available),
+    );
+    let mut fixed_subs: Vec<(u64, PathBuf)> = Vec::new();
+    for index in streams.ass_streams.iter().filter(|_| !fixes.is_empty()) {
+        let source = tmp.0.join(format!("crdl-sub-{index}.ass"));
+        let Ok(bytes) = tokio::fs::read(&source).await else {
+            continue;
+        };
+        if let Some(new) = crate::fonttypos::rewrite_ass_fonts(&bytes, &fixes) {
+            let fixed = tmp.0.join(format!("crdl-fixed-{index}.ass"));
+            tokio::fs::write(&fixed, new).await?;
+            fixed_subs.push((*index, fixed));
+        }
+    }
+    let corrected: Vec<String> = if fixed_subs.is_empty() {
+        Vec::new()
+    } else {
+        let rename = |name: &str| -> String {
+            fixes
+                .iter()
+                .find(|(from, _)| font_key(from) == font_key(name))
+                .map_or_else(|| name.to_string(), |(_, to)| to.clone())
+        };
+        let requested: Vec<String> = requested.iter().map(|n| rename(n)).collect();
+        let faces: Vec<FaceRequest> = faces
+            .iter()
+            .map(|f| FaceRequest {
+                family: rename(&f.family),
+                ..f.clone()
+            })
+            .collect();
+        missing_fonts = not_original(&requested, &faces, &available);
+        fixes
+            .iter()
+            .map(|(from, to)| format!("\"{from}\" -> \"{to}\""))
+            .collect()
+    };
+
+    if new_files.is_empty() && replacements.is_empty() && fixed_subs.is_empty() {
         return Ok(FontRepairReport {
             missing_fonts,
             ..Default::default()
@@ -437,12 +499,48 @@ pub async fn repair_fonts(config: &Config, mkv: &Path) -> Result<FontRepairRepor
         .map(OsString::from)
         .collect();
     args.push(mkv.clone().into_os_string());
-    for part in ["-map", "0"] {
-        args.push(part.into());
-    }
-    for (index, _, _) in &replacements {
-        args.push("-map".into());
-        args.push(format!("-0:{index}").into());
+    if fixed_subs.is_empty() {
+        for part in ["-map", "0"] {
+            args.push(part.into());
+        }
+        for (index, _, _) in &replacements {
+            args.push("-map".into());
+            args.push(format!("-0:{index}").into());
+        }
+    } else {
+        // Every stream in its old place, the corrected subtitle tracks taken
+        // from their own inputs. Naming one stream's metadata source turns off
+        // FFmpeg's automatic copy for all streams, so each one is named.
+        for (_, path) in &fixed_subs {
+            args.push("-i".into());
+            args.push(path.clone().into_os_string());
+        }
+        let mut out = 0usize;
+        for index in 0..streams.stream_count {
+            if replacements.iter().any(|(i, _, _)| *i == index) {
+                continue;
+            }
+            match fixed_subs.iter().position(|(i, _)| *i == index) {
+                Some(input) => {
+                    args.push("-map".into());
+                    args.push(format!("{}:0", input + 1).into());
+                    let disposition = streams
+                        .ass_dispositions
+                        .get(&index)
+                        .cloned()
+                        .unwrap_or_else(|| "0".into());
+                    args.push(format!("-disposition:{out}").into());
+                    args.push(disposition.into());
+                }
+                None => {
+                    args.push("-map".into());
+                    args.push(format!("0:{index}").into());
+                }
+            }
+            args.push(format!("-map_metadata:s:{out}").into());
+            args.push(format!("0:s:{index}").into());
+            out += 1;
+        }
     }
     for part in ["-c", "copy"] {
         args.push(part.into());
@@ -502,6 +600,7 @@ pub async fn repair_fonts(config: &Config, mkv: &Path) -> Result<FontRepairRepor
     Ok(FontRepairReport {
         added,
         replaced,
+        corrected,
         missing_fonts,
     })
 }
@@ -616,6 +715,119 @@ Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\\fnCrdlNowhereFont}Hello\n";
         let again = repair_fonts(&config, &mkv).await.unwrap();
         assert!(again.added.is_empty());
         assert_eq!(again.missing_fonts, vec!["CrdlNowhereFont".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn retry_corrects_font_name_typos_and_keeps_track_order() {
+        use crate::fontfaces::tests::synthetic_face_font;
+        let dir = tempfile::tempdir().unwrap();
+        let fonts_dir = dir.path().join("fonts");
+        std::fs::create_dir_all(&fonts_dir).unwrap();
+        std::fs::write(
+            fonts_dir.join("CrdlTypo-Bold.ttf"),
+            synthetic_face_font("Crdl Typo Sans", "Crdl Typo Sans Bold", 700, 1 << 5),
+        )
+        .unwrap();
+        let header = "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\n\
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n";
+        let events = "\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+Dialogue: 0,0:00:00.00,0:00:01.00,Sign,,0,0,0,,Hello\n";
+        let typo = format!("{header}Style: Sign,Crdl Typo Sans Bo9ld,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n{events}");
+        let fine = format!("{header}Style: Sign,Crdl Typo Sans Bold,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n{events}");
+        let (typo_path, fine_path) = (dir.path().join("typo.ass"), dir.path().join("fine.ass"));
+        std::fs::write(&typo_path, typo).unwrap();
+        std::fs::write(&fine_path, fine).unwrap();
+        let mkv = dir.path().join("episode.mkv");
+        let status = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=64x64:d=1",
+                "-i",
+            ])
+            .arg(&typo_path)
+            .arg("-i")
+            .arg(&fine_path)
+            .args([
+                "-map", "0", "-map", "1", "-map", "2", "-c:v", "ffv1", "-c:s", "copy",
+            ])
+            .args([
+                "-metadata:s:s:0",
+                "language=ger",
+                "-metadata:s:s:0",
+                "title=Deutsch [Signs]",
+            ])
+            .args([
+                "-disposition:s:0",
+                "forced",
+                "-metadata:s:s:1",
+                "language=eng",
+            ])
+            .args(["-disposition:s:1", "default"])
+            .arg(&mkv)
+            .status()
+            .await
+            .expect("ffmpeg must be installed");
+        assert!(status.success());
+
+        let config = Config {
+            font_dirs: vec![fonts_dir.display().to_string()],
+            api_base_url: "http://127.0.0.1:9".into(),
+            ..Config::default()
+        };
+        let report = repair_fonts(&config, &mkv).await.unwrap();
+        assert_eq!(report.added, vec!["CrdlTypo-Bold.ttf".to_string()]);
+        assert_eq!(
+            report.corrected,
+            vec!["\"Crdl Typo Sans Bo9ld\" -> \"Crdl Typo Sans Bold\"".to_string()]
+        );
+        assert!(
+            report.missing_fonts.is_empty(),
+            "{:?}",
+            report.missing_fonts
+        );
+
+        // Same streams in the same order, with language, title and flags kept.
+        let out = tokio::process::Command::new("ffprobe")
+            .args(["-v", "error", "-show_streams", "-of", "json"])
+            .arg(&mkv)
+            .output()
+            .await
+            .unwrap();
+        let probe: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let streams = probe["streams"].as_array().unwrap();
+        let types: Vec<&str> = streams
+            .iter()
+            .map(|s| s["codec_type"].as_str().unwrap())
+            .collect();
+        assert_eq!(types, ["video", "subtitle", "subtitle", "attachment"]);
+        assert_eq!(streams[1]["tags"]["language"], "ger");
+        assert_eq!(streams[1]["tags"]["title"], "Deutsch [Signs]");
+        assert_eq!(streams[1]["disposition"]["forced"], 1);
+        assert_eq!(streams[2]["tags"]["language"], "eng");
+        assert_eq!(streams[2]["disposition"]["default"], 1);
+
+        // The subtitle names the real font now.
+        let sub = dir.path().join("check.ass");
+        let status = tokio::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&mkv)
+            .args(["-map", "0:s:0", "-c", "copy"])
+            .arg(&sub)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        let text = std::fs::read_to_string(&sub).unwrap();
+        assert!(text.contains("Style: Sign,Crdl Typo Sans Bold,"), "{text}");
+
+        // Nothing left to do on a second run.
+        let again = repair_fonts(&config, &mkv).await.unwrap();
+        assert!(again.corrected.is_empty() && again.added.is_empty());
     }
 
     #[tokio::test]
@@ -772,6 +984,7 @@ Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,regular {\\b1}bold\n";
             full_names: [font_key(full)].into_iter().collect(),
             bold,
             italic: false,
+            ..Default::default()
         };
         let available = [
             face("Arial", "Arial", false),

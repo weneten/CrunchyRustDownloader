@@ -1778,7 +1778,7 @@ impl DownloadEngine {
                 // Uploaded attachments count as available fonts, too.
                 let search_dirs =
                     crate::fontfix::font_search_dirs(&self.opts.font_dirs, &self.opts.attachments);
-                let res = fonts::resolve_ass_fonts(
+                let mut res = fonts::resolve_ass_fonts(
                     self.client.http(),
                     self.client.base_url(),
                     &all_font_names,
@@ -1815,6 +1815,46 @@ impl DownloadEngine {
                     self.log(format!(
                         "{label}: auto-attached {attached_count} font file(s) for ASS subtitles."
                     ));
+                }
+                // Names one typo away from a font that will be in the MKV
+                // ("Trebuchet MS Bo9ld") are corrected in the subtitles.
+                if !res.missing.is_empty() {
+                    let available: Vec<crate::fontfaces::SfntFace> = attachments
+                        .iter()
+                        .flat_map(|p| crate::fontfaces::read_sfnt_faces(p))
+                        .collect();
+                    let fixes = crate::fonttypos::typo_fixes(
+                        &res.missing,
+                        &crate::fonttypos::display_names(&available),
+                    );
+                    if !fixes.is_empty() {
+                        let mut rewritten = 0usize;
+                        for sub in sub_inputs
+                            .iter()
+                            .filter(|s| s.format.eq_ignore_ascii_case("ass"))
+                        {
+                            let Ok(bytes) = tokio::fs::read(&sub.path).await else {
+                                continue;
+                            };
+                            if let Some(new) = crate::fonttypos::rewrite_ass_fonts(&bytes, &fixes) {
+                                if tokio::fs::write(&sub.path, new).await.is_ok() {
+                                    rewritten += 1;
+                                }
+                            }
+                        }
+                        if rewritten > 0 {
+                            let pairs: Vec<String> = fixes
+                                .iter()
+                                .map(|(from, to)| format!("\"{from}\" -> \"{to}\""))
+                                .collect();
+                            self.log(format!(
+                                "{label}: corrected font name typo(s) in {rewritten} subtitle track(s): {}",
+                                pairs.join(", ")
+                            ));
+                            res.missing
+                                .retain(|m| !fixes.iter().any(|(from, _)| from == m));
+                        }
+                    }
                 }
                 if !res.missing.is_empty() {
                     self.log(format!(

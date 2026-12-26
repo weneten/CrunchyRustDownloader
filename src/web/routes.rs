@@ -2638,6 +2638,12 @@ async fn api_archive_fonts(
                         report.replaced.join(", ")
                     ));
                 }
+                if !report.corrected.is_empty() {
+                    changes.push(format!(
+                        "corrected font name typo(s) {}",
+                        report.corrected.join(", ")
+                    ));
+                }
                 if changes.is_empty() {
                     msg.push_str("no new fonts found");
                 } else {
