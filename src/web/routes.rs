@@ -38,7 +38,7 @@ use crate::{
         EpisodeSpec, OutputMeta, SeasonSpec,
     },
     web::state::{
-        clean_etp_rt, normalize_metadata_locale, parse_filename_chars,
+        clean_etp_rt, display_dir, normalize_metadata_locale, parse_filename_chars,
         parse_optional_episode_number, parse_track_name_lang, parse_video_codec,
         resolve_template_preset, sanitize_upload_filename, validate_output_template, ConfigView,
         EnqueueOptions, JobStatus, LogEntry, ResolvedJobOptions, SseEvent, WebJob, WebJobView,
@@ -703,7 +703,7 @@ async fn api_preview(
     };
 
     Ok(Json(PreviewResponse {
-        path: full_path.display().to_string(),
+        path: display_dir(&full_path),
     }))
 }
 
@@ -2119,7 +2119,7 @@ async fn api_archive_list(State(state): State<Arc<WebState>>) -> ApiResult<Archi
         .collect();
 
     Ok(Json(ArchiveListResponse {
-        output_dir: out_dir.display().to_string(),
+        output_dir: display_dir(&out_dir),
         entries,
     }))
 }

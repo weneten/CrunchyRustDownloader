@@ -139,6 +139,12 @@ pub struct ConfigView {
     pub clean_season_titles: bool,
     pub filename_chars: String,
     pub output_dir: String,
+    /// `output_dir` as an absolute path, for display.
+    pub resolved_output_dir: String,
+    /// Absolute path used when no output directory is set.
+    pub default_output_dir: String,
+    /// In Docker: the host folder that is mounted as `/downloads`.
+    pub host_downloads: Option<String>,
     pub download_delay: String,
     pub cooldown: String,
     pub max_retries: u32,
@@ -154,6 +160,20 @@ pub struct ConfigView {
     pub font_dirs: Vec<String>,
     pub attachments: Vec<String>,
     pub ffmpeg: String,
+}
+
+/// Path as shown in the Web UI: relative paths such as `.` become absolute.
+pub fn display_dir(path: &Path) -> String {
+    if path.is_absolute() {
+        return path.display().to_string();
+    }
+    let joined = std::env::current_dir().unwrap_or_default().join(path);
+    // Rebuilding from the components removes `.` parts.
+    joined
+        .components()
+        .collect::<PathBuf>()
+        .display()
+        .to_string()
 }
 
 impl ConfigView {
@@ -195,6 +215,12 @@ impl ConfigView {
             clean_season_titles: config.clean_season_titles,
             filename_chars: config.filename_chars.as_str().to_string(),
             output_dir: config.output_dir.clone(),
+            resolved_output_dir: display_dir(&config.output_dir_path()),
+            default_output_dir: display_dir(Path::new(".")),
+            host_downloads: std::env::var("CRDL_HOST_DOWNLOADS")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
             download_delay: config.download_delay.clone(),
             cooldown: config.cooldown.clone(),
             max_retries: config.max_retries,
@@ -1502,6 +1528,25 @@ mod tests {
             error: None,
             missing_fonts: Vec::new(),
         }
+    }
+
+    #[test]
+    fn default_output_dir_is_shown_as_absolute_path() {
+        let cwd = std::env::current_dir().unwrap().display().to_string();
+        let mut config = Config::default();
+        let view = ConfigView::from_config(&config);
+        assert_eq!(view.output_dir, ".");
+        assert_eq!(view.resolved_output_dir, cwd);
+        assert_eq!(view.default_output_dir, cwd);
+
+        config.output_dir = "/media/anime".into();
+        let view = ConfigView::from_config(&config);
+        assert_eq!(view.resolved_output_dir, "/media/anime");
+        assert_eq!(view.default_output_dir, cwd);
+        assert_eq!(
+            display_dir(Path::new("./Show/E01.mkv")),
+            format!("{cwd}/Show/E01.mkv")
+        );
     }
 
     #[test]

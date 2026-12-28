@@ -222,9 +222,10 @@
                 <div class="field">
                   <span class="field-label">Output directory</span>
                   <div class="input-action-row">
-                    <input type="text" class="input mono" id="opt-output-dir" placeholder="." aria-label="Output directory">
+                    <input type="text" class="input mono" id="opt-output-dir" aria-label="Output directory" aria-describedby="opt-output-dir-hint">
                     <button type="button" class="btn btn-secondary btn-sm" data-browse-target="opt-output-dir">Browse…</button>
                   </div>
+                  <span class="muted-text text-xs" id="opt-output-dir-hint"></span>
                 </div>
                 <label class="field">
                   <span class="field-label">Output template</span>
@@ -298,7 +299,7 @@
           <header class="page-head">
             <div class="page-head-row">
               <h1>Library</h1>
-              <p class="page-sub"><strong id="archive-count">0</strong> episodes, <strong id="archive-missing-count">0</strong> missing on disk, in <code id="archive-output-dir">.</code></p>
+              <p class="page-sub"><strong id="archive-count">0</strong> episodes, <strong id="archive-missing-count">0</strong> missing on disk<span id="archive-location"></span></p>
               <div class="page-actions">
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-toggle-import" aria-expanded="false" aria-controls="import-panel">Import MKVs</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-archive-fonts" title="Search again for subtitle fonts that are missing in finished episodes and add them without downloading again">Retry missing fonts</button>
@@ -510,9 +511,10 @@
               <div class="field field-full">
                 <span class="field-label">Output Directory<span class="info-tip" tabindex="0" data-tip="Base folder where downloaded MKVs, the archive (.crdl-rs-archive.json) and temporary resume folders (.crdl-rs-work) are stored. Supports ~ for your home directory. Use Browse to pick a folder on the server.">i</span></span>
                 <div class="input-action-row">
-                  <input type="text" class="input mono" id="cfg-output-dir" placeholder="." aria-label="Output Directory">
+                  <input type="text" class="input mono" id="cfg-output-dir" aria-label="Output Directory" aria-describedby="cfg-output-dir-hint">
                   <button type="button" class="btn btn-secondary btn-sm" data-browse-target="cfg-output-dir">Browse…</button>
                 </div>
+                <span class="muted-text text-xs" id="cfg-output-dir-hint"></span>
               </div>
 
               <div class="field field-full">

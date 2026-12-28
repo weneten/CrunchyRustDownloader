@@ -8,6 +8,8 @@ services:
       - "8787:8787"
     environment:
       TZ: ${TZ:-UTC}
+      # Only for display: lets the Web UI show which host folder /downloads is.
+      CRDL_HOST_DOWNLOADS: ${CRDL_DOWNLOADS:-./downloads}
       # Owner of ./config and ./downloads on the host (default 1000:1000).
       # PUID: 1000
       # PGID: 1000

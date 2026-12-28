@@ -51,7 +51,7 @@
       videoCodec: 'auto',
       audioQuality: '192k',
       outputTemplate: '',
-      outputDir: '.',
+      outputDir: '',
       cleanSeasonTitles: true,
       filenameChars: 'native',
       embedChapters: true,
@@ -272,6 +272,45 @@
   // Bootstrap & Config Sync
   // =========================================================================
 
+  /** The configured directory, or '' for the default (stored as "."). */
+  function explicitDir(dir) {
+    const value = (dir || '').trim();
+    return value === '.' ? '' : value;
+  }
+
+  /** Host path of a folder inside the container's /downloads, else null. */
+  function hostPath(dir) {
+    const host = state.config && state.config.host_downloads;
+    if (!host || !(dir === '/downloads' || dir.startsWith('/downloads/'))) return null;
+    return host.replace(/\/+$/, '') + dir.slice('/downloads'.length);
+  }
+
+  /** Shows the effective directory as placeholder and explains it below the field. */
+  function updateDirField(inputId, fallback) {
+    const input = document.getElementById(inputId);
+    const hint = document.getElementById(`${inputId}-hint`);
+    const host = state.config && state.config.host_downloads;
+    input.placeholder = fallback || '';
+    const dir = input.value.trim() || fallback || '';
+    const mapped = hostPath(dir);
+    const sameFolder = host && `${dir}/`.startsWith(`${host.replace(/\/+$/, '')}/`);
+    if (mapped) hint.textContent = `Folder on the server: ${mapped}`;
+    else if (host && dir && !sameFolder) {
+      hint.textContent = hostPath(fallback || '')
+        ? `Fixed path. Clear the field to use the CRDL_DOWNLOADS folder (${host}).`
+        : `Not the CRDL_DOWNLOADS folder (${host}): a fixed path is set under Settings.`;
+    }
+    else hint.textContent = '';
+    hint.classList.toggle('hidden', !hint.textContent);
+  }
+
+  function updateDirFields() {
+    const cfg = state.config;
+    if (!cfg) return;
+    updateDirField('opt-output-dir', cfg.resolved_output_dir);
+    updateDirField('cfg-output-dir', cfg.default_output_dir);
+  }
+
   function applyConfigToDlOpts(cfg) {
     if (!cfg) return;
     const o = state.dlOpts;
@@ -296,7 +335,8 @@
     o.videoCodec = cfg.video_codec || 'auto';
     o.audioQuality = cfg.audio_quality || '192k';
     o.outputTemplate = resolveTemplateDisplay(cfg.output_template, cfg.resolved_output_template);
-    o.outputDir = cfg.output_dir || '.';
+    // Empty means: the directory from the settings (shown as placeholder).
+    o.outputDir = explicitDir(cfg.output_dir);
     o.cleanSeasonTitles = cfg.clean_season_titles !== false;
     o.filenameChars = cfg.filename_chars || 'native';
     o.embedChapters = cfg.embed_chapters !== false;
@@ -452,6 +492,7 @@
         case 'config_updated': {
           if (msg.config) {
             state.config = msg.config;
+            updateDirFields();
             renderSetupBanner();
             if (!state.settingsDirty) {
               populateSettingsForm(state.config);
@@ -1053,6 +1094,7 @@
     $('#opt-debug-manifest').checked = o.debugManifest;
 
     $('#opt-output-dir').value = o.outputDir;
+    updateDirFields();
     $('#opt-output-template').value = o.outputTemplate;
     $('#opt-clean-season').checked = o.cleanSeasonTitles;
     $('#opt-filename-chars').value = o.filenameChars;
@@ -1074,7 +1116,7 @@
       video_codec: o.videoCodec || 'auto',
       audio_quality: o.audioQuality || '192k',
       output_template: o.outputTemplate || '',
-      output_dir: o.outputDir || '.',
+      output_dir: (o.outputDir || '').trim() || null,
       clean_season_titles: Boolean(o.cleanSeasonTitles),
       filename_chars: o.filenameChars || 'native',
       embed_chapters: Boolean(o.embedChapters),
@@ -1130,7 +1172,7 @@
           title: ep.title || null,
           series_id: ep.series_id || null,
           season_id: ep.season_id || null,
-          output_dir: o.outputDir || '.',
+          output_dir: (o.outputDir || '').trim() || null,
           output_template: o.outputTemplate || 'default',
           clean_season_titles: Boolean(o.cleanSeasonTitles),
           filename_chars: o.filenameChars || 'native',
@@ -1229,7 +1271,7 @@
     const subsStr = o.subsAll ? 'ALL' : (o.subsLangs.join(', ') || 'none');
     const ccStr = o.ccAll ? 'ALL' : (o.ccLangs.join(', ') || 'none');
     $('#batch-options-summary').innerHTML =
-      `Using current options: <strong>${esc(o.videoQuality)}</strong> (${esc(o.videoCodec)}) · Audio: <code>${esc(audioStr)}</code> · Subs: <code>${esc(subsStr)}</code> · CC: <code>${esc(ccStr)}</code> · Dir: <code>${esc(o.outputDir || '.')}</code>`;
+      `Using current options: <strong>${esc(o.videoQuality)}</strong> (${esc(o.videoCodec)}) · Audio: <code>${esc(audioStr)}</code> · Subs: <code>${esc(subsStr)}</code> · CC: <code>${esc(ccStr)}</code> · Dir: <code>${esc(o.outputDir || (state.config && state.config.resolved_output_dir) || '')}</code>`;
     $('#batch-modal').classList.remove('hidden');
     $('#batch-urls').focus();
   }
@@ -1292,7 +1334,7 @@
     folderBrowser.target = input;
     $('#folder-new-name').value = '';
     $('#folder-modal').classList.remove('hidden');
-    loadFolder(input.value.trim());
+    loadFolder(input.value.trim() || input.placeholder.startsWith('/') && input.placeholder || '');
     $('#folder-list').focus();
   }
 
@@ -1780,7 +1822,7 @@
     try {
       const data = await apiFetch('/api/archive');
       state.archiveLoaded = true;
-      state.archiveOutputDir = data.output_dir || '.';
+      state.archiveOutputDir = data.output_dir || '';
       state.archiveEntries = Array.isArray(data.entries) ? data.entries : [];
       renderArchive();
     } catch (err) {
@@ -1842,7 +1884,8 @@
     const entries = state.archiveEntries;
     const missingCount = entries.filter((e) => !e.exists).length;
 
-    $('#archive-output-dir').textContent = state.archiveOutputDir || '.';
+    const dir = state.archiveOutputDir || '';
+    $('#archive-location').innerHTML = dir ? `, in <code>${esc(hostPath(dir) || dir)}</code>` : '';
     $('#archive-count').textContent = String(entries.length);
     $('#archive-missing-count').textContent = String(missingCount);
     const fontIssues = entries.filter((e) => e.exists && e.missing_fonts && e.missing_fonts.length).length;
@@ -2014,7 +2057,8 @@
     $('#cfg-request-locale').value = cfg.request_locale || '';
 
     const displayTemplate = resolveTemplateDisplay(cfg.output_template, cfg.resolved_output_template);
-    $('#cfg-output-dir').value = cfg.output_dir || '.';
+    $('#cfg-output-dir').value = explicitDir(cfg.output_dir);
+    updateDirFields();
     $('#cfg-output-template').value = displayTemplate;
     $('#cfg-clean-season-titles').checked = cfg.clean_season_titles !== false;
     $('#cfg-filename-chars').value = cfg.filename_chars || 'native';
@@ -2799,6 +2843,7 @@
 
     $('#opt-output-dir').addEventListener('input', (ev) => {
       state.dlOpts.outputDir = ev.target.value;
+      updateDirFields();
       scheduleDiscoverPreview();
     });
     $('#opt-output-template').addEventListener('keydown', (ev) => {
@@ -3053,6 +3098,7 @@
       setSettingsDirty(true);
       if (['cfg-output-dir', 'cfg-output-template', 'cfg-filename-chars', 'cfg-video-quality'].includes(ev.target.id)) {
         if (ev.target.id === 'cfg-output-template') highlightActivePreset(ev.target.value);
+        if (ev.target.id === 'cfg-output-dir') updateDirFields();
         scheduleSettingsPreview();
       }
       scheduleSettingsAutosave(700);

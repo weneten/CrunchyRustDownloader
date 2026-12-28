@@ -438,6 +438,10 @@ CRDL_DOWNLOADS=/path/to/your/media   # host folder mounted as /downloads
 TZ=Europe/Berlin                     # container time zone (default UTC)
 ```
 
+Leave the output directory in the Web UI empty to use this folder; the page
+shows which host folder that is. A path set there takes precedence over `.env`.
+Run `docker compose up -d` after changing `.env`.
+
 The output directory can also be picked in the Web UI with **Browse…**, which
 opens a folder browser for the machine (or container) running crdl. Inside a
 container it only sees mounted folders; to make more of a disk selectable, add
