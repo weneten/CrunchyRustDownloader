@@ -1939,7 +1939,9 @@
             <div class="archive-path mono" title="${esc(e.resolved_path || e.path)}">${esc(e.path)}</div>
             <div class="archive-meta-row">
               ${ids.map((id) => `<span class="pill pill-neutral mono">${esc(id)}</span>`).join('')}
+              ${e.is_other_cut ? '<span class="job-tag">Different cut</span>' : ''}
               ${audio.length ? `<span class="job-tag">Audio: ${esc(audio.join(', '))}</span>` : ''}
+              ${(e.other_cuts || []).length ? `<span class="job-tag">Cut differently, not in this file: ${esc(e.other_cuts.join(', '))}</span>` : ''}
               ${subs.length ? `<span class="job-tag">Subs: ${esc(subs.join(', '))}</span>` : ''}
               ${cc.length ? `<span class="job-tag">CC: ${esc(cc.join(', '))}</span>` : ''}
             </div>
@@ -2062,6 +2064,7 @@
     $('#cfg-output-template').value = displayTemplate;
     $('#cfg-clean-season-titles').checked = cfg.clean_season_titles !== false;
     $('#cfg-filename-chars').value = cfg.filename_chars || 'native';
+    $('#cfg-different-cuts').value = cfg.different_cuts || 'separate';
     highlightActivePreset(displayTemplate);
 
     ensureSelectOption($('#cfg-video-quality'), cfg.video_quality || '1080p');
@@ -2223,6 +2226,7 @@
       output_template: $('#cfg-output-template').value.trim(),
       clean_season_titles: $('#cfg-clean-season-titles').checked,
       filename_chars: $('#cfg-filename-chars').value,
+      different_cuts: $('#cfg-different-cuts').value,
       video_quality: $('#cfg-video-quality').value,
       video_codec: $('#cfg-video-codec').value,
       audio_quality: $('#cfg-audio-quality').value,

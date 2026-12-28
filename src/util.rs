@@ -127,6 +127,27 @@ impl FilenameChars {
     }
 }
 
+/// What happens to dubs whose version of the episode is cut differently, so that
+/// their sound does not fit the picture of the main audio language.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum DifferentCuts {
+    /// A second file next to the first one, with the picture of that version.
+    #[default]
+    Separate,
+    /// Not downloaded, with a warning.
+    Skip,
+}
+
+impl DifferentCuts {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Separate => "separate",
+            Self::Skip => "skip",
+        }
+    }
+}
+
 /// Sanitizes a single path component for file systems on Linux, Windows and
 /// macOS.
 pub fn sanitize_component(input: &str) -> String {

@@ -33,6 +33,14 @@ pub struct ArchiveEntry {
     /// state is unknown.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing_fonts: Vec<String>,
+    /// Audio languages that are not in this file because their version of the
+    /// episode is cut differently.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub other_cuts: Vec<String>,
+    /// The file is such a differently cut version. It does not count as the
+    /// episode itself.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_other_cut: bool,
 }
 
 impl ArchiveEntry {
@@ -99,7 +107,7 @@ impl Archive {
             .load()?
             .episodes
             .into_iter()
-            .find(|e| e.matches(ids) && is_non_empty_file(&self.resolve(e))))
+            .find(|e| !e.is_other_cut && e.matches(ids) && is_non_empty_file(&self.resolve(e))))
     }
 
     /// IDs of all episodes whose files still exist.
@@ -108,7 +116,7 @@ impl Archive {
             .load()?
             .episodes
             .into_iter()
-            .filter(|e| is_non_empty_file(&self.resolve(e)))
+            .filter(|e| !e.is_other_cut && is_non_empty_file(&self.resolve(e)))
             .flat_map(|e| e.ids)
             .collect())
     }
@@ -168,8 +176,8 @@ impl Archive {
         Ok(removed)
     }
 
-    /// Removes the first entry matching `path` (if provided) or any ID in `ids`,
-    /// saving atomically when a match was removed.
+    /// Removes the entry of the file `path` or else the episode with any ID in
+    /// `ids`, saving atomically when a match was removed.
     pub fn remove_entry(
         &self,
         path: Option<&Path>,
@@ -178,11 +186,14 @@ impl Archive {
         let _lock = write_lock();
         let mut data = self.load()?;
         let stored_path = path.map(|p| self.stored_path(p));
-        let pos = data.episodes.iter().position(|e| {
-            let path_matches = stored_path.as_ref().is_some_and(|sp| e.path == *sp)
-                || path.is_some_and(|p| e.path == p || self.resolve(e) == p);
-            let id_matches = !ids.is_empty() && e.matches(ids);
-            path_matches || id_matches
+        let by_path = data.episodes.iter().position(|e| {
+            stored_path.as_ref().is_some_and(|sp| e.path == *sp)
+                || path.is_some_and(|p| e.path == p || self.resolve(e) == p)
+        });
+        let pos = by_path.or_else(|| {
+            data.episodes
+                .iter()
+                .position(|e| !e.is_other_cut && e.matches(ids))
         });
         let Some(idx) = pos else {
             return Ok(None);
@@ -212,8 +223,10 @@ impl Archive {
         let _lock = write_lock();
         let mut data = self.load()?;
         entry.path = self.stored_path(&entry.path);
-        data.episodes
-            .retain(|e| !e.matches(&entry.ids) && e.path != entry.path);
+        // A differently cut version shares an ID with its episode.
+        data.episodes.retain(|e| {
+            e.path != entry.path && !(e.is_other_cut == entry.is_other_cut && e.matches(&entry.ids))
+        });
         data.episodes.push(entry);
         self.save(&data)
     }
@@ -308,6 +321,7 @@ fn entry_from_probe(probe: &Value, path: &Path) -> Option<ArchiveEntry> {
     let mut entry = ArchiveEntry {
         ids: vec![id.to_string()],
         path: path.to_path_buf(),
+        is_other_cut: tag(&probe["format"], "CUT").is_some(),
         ..Default::default()
     };
     for stream in probe["streams"].as_array().into_iter().flatten() {
@@ -383,6 +397,49 @@ mod tests {
 
         std::fs::remove_file(&file).unwrap();
         assert!(archive.find(&ids(&["G1"])).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_differently_cut_version_does_not_count_as_the_episode() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = Archive::new(dir.path());
+        let (main, other) = (dir.path().join("a.mkv"), dir.path().join("a [ko-KR].mkv"));
+        std::fs::write(&main, b"x").unwrap();
+        std::fs::write(&other, b"x").unwrap();
+        let other_entry = ArchiveEntry {
+            ids: ids(&["G1_KO"]),
+            path: other.clone(),
+            is_other_cut: true,
+            ..Default::default()
+        };
+        let main_entry = ArchiveEntry {
+            ids: ids(&["G1", "G1_KO"]),
+            path: main.clone(),
+            other_cuts: ids(&["ko-KR"]),
+            ..Default::default()
+        };
+        // Neither replaces the other, whichever is recorded first or again.
+        archive.record(other_entry.clone()).unwrap();
+        archive.record(main_entry.clone()).unwrap();
+        archive.record(other_entry).unwrap();
+        archive.record(main_entry.clone()).unwrap();
+        assert_eq!(archive.list().unwrap().len(), 2);
+        let found = archive.find(&ids(&["G1_KO"])).unwrap().unwrap();
+        assert_eq!(found.path, PathBuf::from("a.mkv"));
+
+        // By ID the episode is removed, by path exactly that file.
+        let removed = archive.remove_entry(None, &ids(&["G1_KO"])).unwrap();
+        assert_eq!(removed.unwrap().path, PathBuf::from("a.mkv"));
+        archive.record(main_entry).unwrap();
+        let removed = archive
+            .remove_entry(Some(&other), &ids(&["G1_KO"]))
+            .unwrap();
+        assert!(removed.unwrap().is_other_cut);
+
+        // Without the episode itself, the other version is not enough.
+        std::fs::remove_file(&main).unwrap();
+        assert!(archive.find(&ids(&["G1"])).unwrap().is_none());
+        assert!(archive.existing_ids().unwrap().is_empty());
     }
 
     #[test]

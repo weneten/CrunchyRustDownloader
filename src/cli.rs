@@ -12,7 +12,10 @@ use crate::{
     error::{CrdlError, Result},
     manifest::VideoCodec,
     mux,
-    util::{find_in_path, parse_languages, EpisodeSpec, FilenameChars, SeasonSpec, TrackNameLang},
+    util::{
+        find_in_path, parse_languages, DifferentCuts, EpisodeSpec, FilenameChars, SeasonSpec,
+        TrackNameLang,
+    },
     web::{self, WebOptions},
     widevine,
 };
@@ -177,6 +180,12 @@ pub struct DownloadArgs {
     /// config: native).
     #[arg(long, value_enum, value_name = "MODE")]
     pub filename_chars: Option<FilenameChars>,
+
+    /// Dubs whose version of the episode is cut differently: save them as a
+    /// separate file with their own picture, or skip them (default from config:
+    /// separate).
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub different_cuts: Option<DifferentCuts>,
 
     /// Video quality: e.g. 1080p, 720p, best, worst.
     #[arg(long, value_name = "QUALITY")]
@@ -414,6 +423,9 @@ pub fn apply_download_overrides(config: &mut Config, args: &DownloadArgs) {
     }
     if let Some(chars) = args.filename_chars {
         config.filename_chars = chars;
+    }
+    if let Some(cuts) = args.different_cuts {
+        config.different_cuts = cuts;
     }
     if let Some(q) = &args.video_quality {
         config.video_quality = q.trim().to_string();
@@ -961,6 +973,7 @@ fn run_config(config: &Config, path: &Path, args: &ConfigArgs) -> Result<()> {
             println!("output_template: {}", config.output_template);
             println!("clean_season_titles: {}", config.clean_season_titles);
             println!("filename_chars: {}", config.filename_chars.as_str());
+            println!("different_cuts: {}", config.different_cuts.as_str());
             println!("output_dir: {}", config.output_dir);
             println!("download_delay: {}", config.download_delay);
             println!("cooldown: {}", config.cooldown);

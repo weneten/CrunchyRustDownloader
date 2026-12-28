@@ -98,6 +98,8 @@ pub struct MockInner {
     pub rotate_segment_tokens: bool,
     pub dub_forced_subtitles: bool,
     pub ass_subtitles: bool,
+    /// Content IDs with this ending get a longer video and audio track.
+    pub other_cut: Option<String>,
 }
 
 pub struct MockState {
@@ -231,6 +233,10 @@ impl MockServer {
         self.state.inner.lock().unwrap().dub_forced_subtitles = enabled;
     }
 
+    pub fn set_other_cut(&self, id_suffix: &str) {
+        self.state.inner.lock().unwrap().other_cut = Some(id_suffix.into());
+    }
+
     pub fn set_ass_subtitles(&self, enabled: bool) {
         self.state.inner.lock().unwrap().ass_subtitles = enabled;
     }
@@ -261,6 +267,7 @@ pub fn router(state: Arc<MockState>) -> Router {
         .route("/media/video/seg_1.m4s", get(media_video_seg))
         .route("/media/audio/init.m4a", get(media_audio_init))
         .route("/media/audio/seg_1.m4s", get(media_audio_seg))
+        .route("/media/{kind}/{file}", get(media_long))
         .route("/media/subs/{file}", get(media_subtitle))
         .route("/media/cc/{file}", get(media_cc))
         .route("/media/cover.png", get(media_cover))
@@ -652,11 +659,20 @@ async fn manifest(
         return unauthorized();
     }
     let content_id = file.trim_end_matches(".mpd");
-    let (manifest_req, rotate) = {
+    let (manifest_req, rotate, other_cut) = {
         let mut inner = state.inner.lock().unwrap();
         inner.manifest_requests += 1;
-        (inner.manifest_requests, inner.rotate_segment_tokens)
+        let other_cut = inner
+            .other_cut
+            .as_ref()
+            .is_some_and(|suffix| content_id.ends_with(suffix.as_str()));
+        (
+            inner.manifest_requests,
+            inner.rotate_segment_tokens,
+            other_cut,
+        )
     };
+    let long = if other_cut { "-long" } else { "" };
     let query_suffix = if rotate {
         format!("?sig=token-{manifest_req}")
     } else {
@@ -672,8 +688,8 @@ async fn manifest(
       </ContentProtection>
       <Representation id="v1080" bandwidth="5000000" width="160" height="1080" codecs="avc1.640028">
         <SegmentTemplate timescale="1000" duration="4000" startNumber="1"
-          initialization="/media/video/init.mp4{query_suffix}"
-          media="/media/video/seg_$Number$.m4s{query_suffix}"/>
+          initialization="/media/video{long}/init.mp4{query_suffix}"
+          media="/media/video{long}/seg_$Number$.m4s{query_suffix}"/>
       </Representation>
     </AdaptationSet>
     <AdaptationSet contentType="audio" mimeType="audio/mp4" lang="ja">
@@ -682,8 +698,8 @@ async fn manifest(
       </ContentProtection>
       <Representation id="a192" bandwidth="192000" codecs="mp4a.40.2">
         <SegmentTemplate timescale="1000" duration="4000" startNumber="1"
-          initialization="/media/audio/init.m4a{query_suffix}"
-          media="/media/audio/seg_$Number$.m4s{query_suffix}"/>
+          initialization="/media/audio{long}/init.m4a{query_suffix}"
+          media="/media/audio{long}/seg_$Number$.m4s{query_suffix}"/>
       </Representation>
     </AdaptationSet>
   </Period>
@@ -910,6 +926,30 @@ async fn media_audio_seg(State(state): State<Arc<MockState>>) -> Response {
         .push("audio-seg1".into());
     let (_, seg) = split_fixture("enc_audio.m4a");
     ([(header::CONTENT_TYPE, "audio/iso.segment")], seg).into_response()
+}
+
+/// The tracks of a version with a different cut (3 s instead of 1 s).
+async fn media_long(
+    State(state): State<Arc<MockState>>,
+    AxumPath((kind, file)): AxumPath<(String, String)>,
+) -> Response {
+    let name = match kind.as_str() {
+        "video-long" => "enc_video_long.mp4",
+        "audio-long" => "enc_audio_long.m4a",
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    state
+        .inner
+        .lock()
+        .unwrap()
+        .media_requests
+        .push(format!("{kind}:{file}"));
+    let (init, segment) = split_fixture(name);
+    if file.starts_with("init") {
+        init.into_response()
+    } else {
+        segment.into_response()
+    }
 }
 
 fn vtt_for(name: &str) -> &'static str {

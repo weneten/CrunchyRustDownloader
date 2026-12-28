@@ -26,6 +26,7 @@ use crate::{
     },
     archive::{is_non_empty_file, Archive, ArchiveEntry},
     config::Config,
+    cuts::{self, Comparison},
     decrypt::decrypt_file_with_fallback,
     error::{CrdlError, Result},
     fonts,
@@ -34,8 +35,8 @@ use crate::{
     util::{
         canonical_locale, clean_season_title, contains_all, format_bytes, format_bytes_speed,
         format_duration, is_all_token, parse_languages, render_output_template,
-        retry_after_from_headers, same_locale, sanitize_component, EpisodeNumber, EpisodeSpec,
-        FilenameChars, OutputMeta, SeasonSpec, TrackNameLang,
+        retry_after_from_headers, same_locale, sanitize_component, DifferentCuts, EpisodeNumber,
+        EpisodeSpec, FilenameChars, OutputMeta, SeasonSpec, TrackNameLang,
     },
     widevine::{self, content_keys, ContentKey, Device},
 };
@@ -154,6 +155,7 @@ pub struct DownloadOptions {
     pub output_template: String,
     pub clean_season_titles: bool,
     pub filename_chars: FilenameChars,
+    pub different_cuts: DifferentCuts,
     pub output_dir: PathBuf,
     pub download_delay: Duration,
     pub cooldown: Duration,
@@ -205,6 +207,7 @@ impl DownloadOptions {
             output_template: config.resolved_output_template().to_string(),
             clean_season_titles: config.clean_season_titles,
             filename_chars: config.filename_chars,
+            different_cuts: config.different_cuts,
             output_dir: config.output_dir_path(),
             download_delay: config.download_delay()?,
             cooldown: config.cooldown()?,
@@ -264,7 +267,7 @@ impl ResumeState {
 #[derive(Debug, Clone)]
 struct VersionSession {
     locale: String,
-    _content_id: String,
+    content_id: String,
     keys: Vec<ContentKey>,
     audio_track: SelectedTrack,
     video_track: Option<SelectedTrack>,
@@ -293,7 +296,9 @@ struct PreparedEpisode {
     complete: bool,
     /// In the order of the selected audio languages.
     sessions: Vec<VersionSession>,
-    subtitles: CollectedSubtitles,
+    /// Per opened version, with the index of its session. Versions opened only
+    /// for their subtitles/CC have none.
+    subtitles: Vec<(Option<usize>, CollectedSubtitles)>,
     /// Content IDs opened only for their subtitles/CC.
     extra_ids: Vec<String>,
 }
@@ -317,7 +322,40 @@ fn subtitle_url_identity(raw: &str) -> String {
     }
 }
 
+/// One MKV of an episode: usually the only one, plus one for every version that is
+/// cut differently.
+struct OutputFile {
+    label: String,
+    path: PathBuf,
+    /// Languages of a differently cut version; empty for the episode itself.
+    cut: String,
+    /// The version the picture and the chapters come from.
+    content_id: String,
+    /// For the subtitle files.
+    dir: PathBuf,
+    video: PathBuf,
+    audios: Vec<AudioInput>,
+    subtitles: CollectedSubtitles,
+}
+
 impl CollectedSubtitles {
+    /// The tracks of several versions. For each locale the first one counts.
+    fn join<'a>(versions: impl IntoIterator<Item = &'a Self>) -> Self {
+        let mut out = Self::default();
+        for version in versions {
+            for (from, to) in [
+                (&version.full, &mut out.full),
+                (&version.dub, &mut out.dub),
+                (&version.captions, &mut out.captions),
+            ] {
+                for (locale, info) in from {
+                    to.entry(locale.clone()).or_insert_with(|| info.clone());
+                }
+            }
+        }
+        out
+    }
+
     fn merge(&mut self, playback: &PlaybackResponse, session_audio_locale: &str) {
         for (locale, info) in &playback.subtitles {
             if info.url.trim().is_empty() {
@@ -1099,7 +1137,13 @@ impl DownloadEngine {
         info.available_audio_locales(None)
             .into_iter()
             .filter(|l| all || self.opts.audio_langs.iter().any(|w| same_locale(w, l)))
-            .filter(|l| !entry.audio.iter().any(|a| same_locale(a, l)))
+            .filter(|l| {
+                !entry
+                    .audio
+                    .iter()
+                    .chain(&entry.other_cuts)
+                    .any(|a| same_locale(a, l))
+            })
             .collect()
     }
 
@@ -1468,7 +1512,9 @@ impl DownloadEngine {
                     self.opts.video_codec,
                 )?)
             } else {
-                None
+                // Only needed if this version turns out to be cut differently.
+                mpd.select_video_track_with_codec(&self.opts.video_quality, self.opts.video_codec)
+                    .ok()
             };
             let pssh_payload = mpd.widevine_pssh_payload().ok_or_else(|| {
                 CrdlError::Download(format!(
@@ -1493,14 +1539,16 @@ impl DownloadEngine {
                 "{label}: license for {locale} contains {} content key(s)",
                 keys.len()
             ));
-            prepared.subtitles.merge(&playback, locale);
+            let mut subtitles = CollectedSubtitles::default();
+            subtitles.merge(&playback, locale);
+            prepared.subtitles.push((Some(idx), subtitles));
             // Strictly sequential playback sessions: release the stream right
             // after extracting manifest/license/subtitles, before the next
             // language is opened.
             self.release_streams(streams).await;
             prepared.sessions.push(VersionSession {
                 locale: locale.clone(),
-                _content_id: content_id,
+                content_id,
                 keys,
                 audio_track,
                 video_track,
@@ -1518,7 +1566,7 @@ impl DownloadEngine {
             let mut seen_extra: Vec<String> = prepared
                 .sessions
                 .iter()
-                .map(|s| s._content_id.to_ascii_lowercase())
+                .map(|s| s.content_id.to_ascii_lowercase())
                 .chain(prepared.extra_ids.iter().cloned())
                 .collect();
             let extra_versions = canonical_available(audio_versions.iter().map(|(l, _)| l.clone()));
@@ -1542,7 +1590,9 @@ impl DownloadEngine {
                 self.opening_stream.store(false, Ordering::Relaxed);
                 match playback {
                     Ok(playback) => {
-                        prepared.subtitles.merge(&playback, &locale);
+                        let mut subtitles = CollectedSubtitles::default();
+                        subtitles.merge(&playback, &locale);
+                        prepared.subtitles.push((None, subtitles));
                         prepared.extra_ids.push(key);
                         self.verbose(format!(
                             "{label}: opened additional version {locale} ({cid}) for subtitles/CC"
@@ -1562,8 +1612,295 @@ impl DownloadEngine {
         prepared.complete = true;
         prepared.gate = None;
 
-        let (subtitles, forced_subtitles, captions) = prepared.subtitles.clone().resolve();
         let sessions = &prepared.sessions;
+        let first = sessions
+            .first()
+            .ok_or_else(|| CrdlError::Download(format!("{label}: no video track selected")))?;
+        let video_track = first.video_track.as_ref().ok_or_else(|| {
+            CrdlError::Download(format!(
+                "{label}: manifest contains no video Representation"
+            ))
+        })?;
+        let video_path = work_dir.join("video.mp4");
+        let mut jobs = vec![TrackJob {
+            key: VIDEO_KEY.into(),
+            bandwidth: video_track.bandwidth,
+            representation_id: &video_track.representation_id,
+            source: &video_track.source,
+            path: video_path.clone(),
+            keys: &first.keys,
+            desc: format!("Video {} ({})", video_track.label, first.locale),
+        }];
+        let mut audio_inputs: Vec<AudioInput> = Vec::new();
+        for (i, session) in sessions.iter().enumerate() {
+            let path = work_dir.join(format!(
+                "audio_{}_{}.m4a",
+                i,
+                sanitize_component(&session.locale)
+            ));
+            jobs.push(TrackJob {
+                key: audio_key(i),
+                bandwidth: session.audio_track.bandwidth,
+                representation_id: &session.audio_track.representation_id,
+                source: &session.audio_track.source,
+                path: path.clone(),
+                keys: &session.keys,
+                desc: format!("Audio {} ({})", session.locale, session.audio_track.label),
+            });
+            audio_inputs.push(AudioInput {
+                path,
+                locale: session.locale.clone(),
+                is_main: i == 0,
+            });
+        }
+        self.download_tracks(&jobs, work_dir, state, label).await?;
+
+        let mut groups = self.group_by_cut(label, &audio_inputs).await.into_iter();
+        let main_group = groups.next().unwrap_or_default();
+        let locales = |group: &[usize]| -> Vec<String> {
+            group.iter().map(|&i| sessions[i].locale.clone()).collect()
+        };
+        let subtitles_of = |group: &[usize], extra: bool| {
+            CollectedSubtitles::join(prepared.subtitles.iter().filter_map(|(session, subs)| {
+                session
+                    .map_or(extra, |i| group.contains(&i))
+                    .then_some(subs)
+            }))
+        };
+        let mut other_cuts: Vec<String> = Vec::new();
+        let mut others: Vec<(OutputFile, Vec<String>)> = Vec::new();
+        for group in groups {
+            let cut = locales(&group).join(", ");
+            other_cuts.extend(locales(&group));
+            if self.opts.different_cuts == DifferentCuts::Skip {
+                self.log(format!(
+                    "Warning: {label}: the {cut} version is cut differently, so its sound does not fit this picture. Left out (different_cuts = \"skip\")."
+                ));
+                continue;
+            }
+            let session = &sessions[group[0]];
+            let path = with_id_suffix(output, &cut);
+            if self.should_skip(&path) {
+                self.log(format!(
+                    "{label}: the {cut} version is cut differently and already exists ({}), skipped.",
+                    path.display()
+                ));
+                continue;
+            }
+            let Some(track) = session.video_track.as_ref() else {
+                self.log(format!(
+                    "Warning: {label}: the {cut} version is cut differently, but has no matching video. Left out."
+                ));
+                continue;
+            };
+            self.log(format!(
+                "{label}: the {cut} version is cut differently, so its sound does not fit this picture. Saving it with its own picture as {}",
+                path.display()
+            ));
+            let number = others.len() + 1;
+            let video = work_dir.join(format!(
+                "video_{number}_{}.mp4",
+                sanitize_component(&session.locale)
+            ));
+            jobs.push(TrackJob {
+                key: format!("{VIDEO_KEY}-{number}"),
+                bandwidth: track.bandwidth,
+                representation_id: &track.representation_id,
+                source: &track.source,
+                path: video.clone(),
+                keys: &session.keys,
+                desc: format!("Video {} ({})", track.label, session.locale),
+            });
+            let mut audios: Vec<AudioInput> =
+                group.iter().map(|&i| audio_inputs[i].clone()).collect();
+            audios[0].is_main = true;
+            others.push((
+                OutputFile {
+                    label: format!("{label} [{cut}]"),
+                    path,
+                    content_id: session.content_id.clone(),
+                    dir: work_dir.join(format!("version_{number}")),
+                    video,
+                    audios,
+                    subtitles: subtitles_of(&group, false),
+                    cut,
+                },
+                group
+                    .iter()
+                    .map(|&i| sessions[i].content_id.clone())
+                    .collect(),
+            ));
+        }
+        if !others.is_empty() {
+            self.download_tracks(&jobs, work_dir, state, label).await?;
+        }
+
+        // Poster as `cover`, the episode still as `cover_land`; without a poster the
+        // still is the cover, as before.
+        let (cover, cover_land) = if self.opts.embed_cover {
+            let poster = match self.series_poster_url(&info.series_id, label).await {
+                Some(url) => {
+                    self.fetch_image(&url, work_dir, "poster", "Series poster")
+                        .await
+                }
+                None => None,
+            };
+            let still = if info.thumbnail_url.trim().is_empty() {
+                None
+            } else {
+                self.fetch_image(&info.thumbnail_url, work_dir, "still", "Cover art")
+                    .await
+            };
+            match poster {
+                Some(poster) => (Some(poster), still),
+                None => (still, None),
+            }
+        } else {
+            (None, None)
+        };
+
+        // The other versions first: once the episode itself is recorded, it is skipped
+        // next time.
+        for (file, ids) in others {
+            let (label, path) = (file.label.clone(), file.path.clone());
+            match self.write_mkv(info, file, &cover, &cover_land).await {
+                Ok(entry) => {
+                    self.log(format!("Done: {label} -> {}", path.display()));
+                    self.record(ArchiveEntry {
+                        ids,
+                        is_other_cut: true,
+                        ..entry
+                    });
+                }
+                Err(e) if e.is_rate_limit() || matches!(e, CrdlError::Cancelled) => return Err(e),
+                Err(e) => self.log(format!("Warning: could not save {label}: {e}")),
+            }
+        }
+        let file = OutputFile {
+            label: label.to_string(),
+            path: output.to_path_buf(),
+            cut: String::new(),
+            content_id: info.id.clone(),
+            dir: work_dir.to_path_buf(),
+            video: video_path,
+            audios: main_group
+                .iter()
+                .map(|&i| audio_inputs[i].clone())
+                .collect(),
+            subtitles: subtitles_of(&main_group, true),
+        };
+        let entry = self.write_mkv(info, file, &cover, &cover_land).await?;
+        Ok(ArchiveEntry {
+            other_cuts,
+            ..entry
+        })
+    }
+
+    /// Downloads and decrypts the tracks at the same time. Finished ones are only
+    /// checked.
+    async fn download_tracks(
+        &self,
+        jobs: &[TrackJob<'_>],
+        work_dir: &Path,
+        state: &StateStore,
+        label: &str,
+    ) -> Result<()> {
+        self.emit(DownloadEvent::TracksPlanned {
+            tracks: jobs.iter().map(|job| job.plan(state)).collect(),
+        });
+        self.emit_stage(label, format!("Loading {} media tracks", jobs.len()));
+        let downloads: Vec<_> = jobs
+            .iter()
+            .map(|job| async move {
+                self.emit_track_status(&job.key, TrackStatus::Downloading);
+                let result = self
+                    .fetch_and_decrypt_track(job, work_dir, state, label)
+                    .await;
+                let status = if result.is_ok() {
+                    TrackStatus::Done
+                } else {
+                    TrackStatus::Waiting
+                };
+                self.emit_track_status(&job.key, status);
+                result
+            })
+            .collect();
+        // Let the other tracks finish if one fails; the retry then resumes with
+        // only the missing ones.
+        let errors: Vec<CrdlError> = stream::iter(downloads)
+            .buffer_unordered(self.opts.parallel_tracks.clamp(1, 8))
+            .filter_map(|result| async move { result.err() })
+            .collect()
+            .await;
+        if let Some(error) = errors.into_iter().reduce(|first, next| {
+            if first.is_rate_limit() {
+                first
+            } else if next.is_rate_limit() {
+                next
+            } else {
+                first
+            }
+        }) {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Groups the audio tracks by the version whose picture they fit. The first
+    /// group belongs to the main audio language.
+    async fn group_by_cut(&self, label: &str, audios: &[AudioInput]) -> Vec<Vec<usize>> {
+        let mut groups = vec![vec![0]];
+        if audios.len() < 2 {
+            return groups;
+        }
+        let mut lengths = Vec::with_capacity(audios.len());
+        for audio in audios {
+            lengths.push(mux::media_duration_ms(&self.opts.ffmpeg, &audio.path).await);
+        }
+        let same_length = |a: usize, b: usize| match (lengths[a], lengths[b]) {
+            (Some(a), Some(b)) => a.abs_diff(b) <= cuts::SAME_LENGTH_MS,
+            _ => true,
+        };
+        for i in 1..audios.len() {
+            if same_length(0, i) {
+                groups[0].push(i);
+                continue;
+            }
+            // Some dubs are only longer at the end, e.g. for their own credits.
+            self.emit_stage(
+                label,
+                format!("Comparing the sound of {}", audios[i].locale),
+            );
+            let comparison =
+                cuts::compare_files(&self.opts.ffmpeg, &audios[0].path, &audios[i].path).await;
+            self.verbose(format!(
+                "{label}: {} is {:?} ms long, {} {:?} ms: {comparison:?}",
+                audios[i].locale, lengths[i], audios[0].locale, lengths[0]
+            ));
+            if comparison == Some(Comparison::InStep) {
+                groups[0].push(i);
+            } else if let Some(group) = groups[1..].iter_mut().find(|g| same_length(g[0], i)) {
+                group.push(i);
+            } else {
+                groups.push(vec![i]);
+            }
+        }
+        groups
+    }
+
+    /// Adds subtitles, chapters and fonts and writes the MKV.
+    async fn write_mkv(
+        &self,
+        info: &EpisodeInfo,
+        file: OutputFile,
+        cover: &Option<PathBuf>,
+        cover_land: &Option<PathBuf>,
+    ) -> Result<ArchiveEntry> {
+        let label = file.label.as_str();
+        let output = file.path.as_path();
+        let work_dir = file.dir.as_path();
+        tokio::fs::create_dir_all(work_dir).await?;
+        let (subtitles, forced_subtitles, captions) = file.subtitles.resolve();
 
         let available_sub_locales: Vec<String> = subtitles.keys().cloned().collect();
         let sub_selection = resolve_track_selection(
@@ -1620,89 +1957,8 @@ impl DownloadEngine {
             .await?,
         );
 
-        // All playback sessions are closed at this point, so the tracks can be
-        // downloaded at the same time without occupying additional streams.
-        let first = sessions
-            .first()
-            .ok_or_else(|| CrdlError::Download(format!("{label}: no video track selected")))?;
-        let video_track = first.video_track.as_ref().ok_or_else(|| {
-            CrdlError::Download(format!(
-                "{label}: manifest contains no video Representation"
-            ))
-        })?;
-        let video_path = work_dir.join("video.mp4");
-        let mut jobs = vec![TrackJob {
-            key: VIDEO_KEY.into(),
-            bandwidth: video_track.bandwidth,
-            representation_id: &video_track.representation_id,
-            source: &video_track.source,
-            path: video_path.clone(),
-            keys: &first.keys,
-            desc: format!("Video {} ({})", video_track.label, first.locale),
-        }];
-        let mut audio_inputs: Vec<AudioInput> = Vec::new();
-        for (i, session) in sessions.iter().enumerate() {
-            let path = work_dir.join(format!(
-                "audio_{}_{}.m4a",
-                i,
-                sanitize_component(&session.locale)
-            ));
-            jobs.push(TrackJob {
-                key: audio_key(i),
-                bandwidth: session.audio_track.bandwidth,
-                representation_id: &session.audio_track.representation_id,
-                source: &session.audio_track.source,
-                path: path.clone(),
-                keys: &session.keys,
-                desc: format!("Audio {} ({})", session.locale, session.audio_track.label),
-            });
-            audio_inputs.push(AudioInput {
-                path,
-                locale: session.locale.clone(),
-                is_main: i == 0,
-            });
-        }
-        self.emit(DownloadEvent::TracksPlanned {
-            tracks: jobs.iter().map(|job| job.plan(state)).collect(),
-        });
-        self.emit_stage(label, format!("Loading {} media tracks", jobs.len()));
-        let downloads: Vec<_> = jobs
-            .iter()
-            .map(|job| async move {
-                self.emit_track_status(&job.key, TrackStatus::Downloading);
-                let result = self
-                    .fetch_and_decrypt_track(job, work_dir, state, label)
-                    .await;
-                let status = if result.is_ok() {
-                    TrackStatus::Done
-                } else {
-                    TrackStatus::Waiting
-                };
-                self.emit_track_status(&job.key, status);
-                result
-            })
-            .collect();
-        // Let the other tracks finish if one fails; the retry then resumes with
-        // only the missing ones.
-        let errors: Vec<CrdlError> = stream::iter(downloads)
-            .buffer_unordered(self.opts.parallel_tracks.clamp(1, 8))
-            .filter_map(|result| async move { result.err() })
-            .collect()
-            .await;
-        if let Some(error) = errors.into_iter().reduce(|first, next| {
-            if first.is_rate_limit() {
-                first
-            } else if next.is_rate_limit() {
-                next
-            } else {
-                first
-            }
-        }) {
-            return Err(error);
-        }
-
         let chapters: Vec<mux::Chapter> = if self.opts.embed_chapters {
-            match self.client.skip_events(&info.id).await {
+            match self.client.skip_events(&file.content_id).await {
                 Ok(skips) => {
                     if !skips.is_empty() {
                         self.verbose(format!(
@@ -1728,31 +1984,7 @@ impl DownloadEngine {
             Vec::new()
         };
 
-        // Poster as `cover`, the episode still as `cover_land`; without a poster the
-        // still is the cover, as before.
-        let (cover, cover_land) = if self.opts.embed_cover {
-            let poster = match self.series_poster_url(&info.series_id, label).await {
-                Some(url) => {
-                    self.fetch_image(&url, work_dir, "poster", "Series poster")
-                        .await
-                }
-                None => None,
-            };
-            let still = if info.thumbnail_url.trim().is_empty() {
-                None
-            } else {
-                self.fetch_image(&info.thumbnail_url, work_dir, "still", "Cover art")
-                    .await
-            };
-            match poster {
-                Some(poster) => (Some(poster), still),
-                None => (still, None),
-            }
-        } else {
-            (None, None)
-        };
-
-        self.trim_subtitles(label, &video_path, &sub_inputs).await;
+        self.trim_subtitles(label, &file.video, &sub_inputs).await;
 
         let mut attachments = self.opts.attachments.clone();
         let mut missing_fonts: Vec<String> = Vec::new();
@@ -1891,20 +2123,25 @@ impl DownloadEngine {
         }
 
         let mux_req = MuxRequest {
-            video: video_path,
-            audios: audio_inputs,
+            video: file.video,
+            audios: file.audios,
             subtitles: sub_inputs,
             output: output.to_path_buf(),
             metadata: EpisodeMetadata {
                 series_title: info.series_title.clone(),
                 series_id: info.series_id.clone(),
                 season_id: info.season_id.clone(),
-                episode_id: info.id.clone(),
-                title: info.title.clone(),
+                episode_id: file.content_id,
+                title: if file.cut.is_empty() {
+                    info.title.clone()
+                } else {
+                    format!("{} [{}]", info.title, file.cut)
+                },
                 description: info.description.clone(),
                 season_number: info.season_number,
                 episode_number: info.episode_number,
                 air_date: info.air_date.clone(),
+                cut: file.cut,
             },
             attachments,
             track_name_lang: self.opts.track_name_lang,
@@ -1937,8 +2174,8 @@ impl DownloadEngine {
             &mux_req,
             &MuxExtras {
                 chapters,
-                cover,
-                cover_land,
+                cover: cover.clone(),
+                cover_land: cover_land.clone(),
             },
         )
         .await?;
@@ -1958,6 +2195,7 @@ impl DownloadEngine {
             subtitles: sub_locales(false),
             cc: sub_locales(true),
             missing_fonts,
+            ..Default::default()
         })
     }
 
@@ -2645,6 +2883,7 @@ fn episode_label(info: &EpisodeInfo) -> String {
     )
 }
 
+/// Appends ` [id]` to the file name.
 fn with_id_suffix(path: &Path, id: &str) -> PathBuf {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let mut name = format!("{stem} [{}]", sanitize_component(id));
@@ -3063,6 +3302,7 @@ pub fn describe_options(opts: &DownloadOptions) -> Vec<(String, String)> {
         ("audio_quality".into(), opts.audio_quality.clone()),
         ("output_template".into(), opts.output_template.clone()),
         ("output_dir".into(), opts.output_dir.display().to_string()),
+        ("different_cuts".into(), opts.different_cuts.as_str().into()),
         (
             "download_delay".into(),
             format_duration(opts.download_delay),

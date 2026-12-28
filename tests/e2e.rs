@@ -1183,6 +1183,95 @@ async fn episode_and_season_ranges_work_in_list_and_download() {
 }
 
 #[tokio::test]
+async fn a_differently_cut_dub_gets_its_own_file() {
+    let server = MockServer::start().await;
+    server.set_other_cut("_EN");
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = base_config(&server, dir.path());
+    config.audio_lang = "ja-JP,de-DE,en-US".into();
+    config.subs_lang = "de-DE".into();
+    config.main_language.clear();
+    let cfg = save_config(&config, dir.path())
+        .to_string_lossy()
+        .to_string();
+    let url = "https://www.crunchyroll.com/watch/GE001";
+    let main = dir.path().join("out/Mock Series/01 - Episode One.mkv");
+    let other = dir
+        .path()
+        .join("out/Mock Series/01 - Episode One [en-US].mkv");
+    let languages = |probe: &Value, kind: &str| -> Vec<String> {
+        probe["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["codec_type"] == kind)
+            .map(|s| tag(s, "language").to_string())
+            .collect()
+    };
+    let seconds = |probe: &Value| -> f64 {
+        probe["format"]["duration"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+
+    let out = run_cli(&["download", url, "--config", &cfg]).await;
+    assert_success(&out);
+    let (main_probe, other_probe) = (ffprobe(&main), ffprobe(&other));
+    assert_eq!(languages(&main_probe, "audio"), ["jpn", "ger"]);
+    assert_eq!(languages(&other_probe, "audio"), ["eng"]);
+    // Each file has the picture of its own version, and only its own chapters.
+    assert!(seconds(&main_probe) < 2.5, "{}", seconds(&main_probe));
+    assert!(seconds(&other_probe) > 2.8, "{}", seconds(&other_probe));
+    assert_eq!(ffprobe_chapters(&main).len(), 2);
+    assert!(ffprobe_chapters(&other).is_empty());
+    assert_eq!(languages(&other_probe, "subtitle"), ["ger"]);
+
+    // The next run finds the episode complete, without asking for English again.
+    let requests = server.state.inner.lock().unwrap().playback_requests.len();
+    let out = run_cli(&["download", url, "--config", &cfg]).await;
+    assert_success(&out);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(!text.contains("en-US"), "{text}");
+    assert_eq!(
+        server.state.inner.lock().unwrap().playback_requests.len(),
+        requests
+    );
+
+    // An import recognises both files again.
+    std::fs::remove_file(dir.path().join("out/.crdl-rs-archive.json")).unwrap();
+    assert_success(&run_cli(&["import", "--config", &cfg]).await);
+    let archive: Value = serde_json::from_slice(
+        &std::fs::read(dir.path().join("out/.crdl-rs-archive.json")).unwrap(),
+    )
+    .unwrap();
+    let entries = archive["episodes"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{archive}");
+    assert_eq!(
+        entries.iter().filter(|e| e["is_other_cut"] == true).count(),
+        1,
+        "{archive}"
+    );
+
+    // With "skip" the dub is only left out.
+    std::fs::remove_file(&other).unwrap();
+    let out = run_cli(&[
+        "download",
+        url,
+        "--config",
+        &cfg,
+        "--different-cuts",
+        "skip",
+        "--overwrite",
+    ])
+    .await;
+    assert_success(&out);
+    assert_eq!(languages(&ffprobe(&main), "audio"), ["jpn", "ger"]);
+    assert!(!other.exists());
+}
+
+#[tokio::test]
 async fn chapters_and_cover_art_are_embedded_in_mkv() {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();

@@ -3,6 +3,7 @@ pub mod archive;
 pub mod auth;
 pub mod cli;
 pub mod config;
+pub mod cuts;
 pub mod decrypt;
 pub mod download;
 pub mod error;

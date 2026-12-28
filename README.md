@@ -175,6 +175,7 @@ audio_quality = "192k"
 output_template = "{series}/Season {season:02}/{series} - S{season:02}E{episode:02} - {title}.mkv"
 clean_season_titles = true   # {season_title} without "(Korean Version)", "(1156-current)"
 filename_chars = "native"    # or "windows", see below
+different_cuts = "separate"  # dubs with a different cut: "separate" file or "skip", see below
 output_dir = "."
 embed_chapters = true        # embed intro/ending/recap chapters from skip-events
 embed_cover = false          # attach episode thumbnail as cover image
@@ -241,6 +242,17 @@ episode range suffixes such as `(Korean Version)`, `(English Dub)` or
   control characters, so `Re:ZERO` and `Are You?` stay as they are.
 - `windows`: also `\ : * ? " < > |` and trailing dots. Use this if the files end up
   on Windows, a Samba share or a FAT/exFAT drive.
+
+`different_cuts` is about dubs whose version of the episode is cut differently. Every
+dub has its own video on Crunchyroll, and crdl puts all audio tracks over the picture
+of the main audio language. That only fits if the versions are cut the same, so crdl
+compares their length and, if it differs, their sound:
+
+- `separate` (default): a dub that runs out of step is saved next to the episode with
+  its own picture, subtitles and chapters, e.g. `Title.mkv` and `Title [ko-KR].mkv`.
+- `skip`: the dub is left out, with a warning in the log.
+
+Dubs that are only longer at the end, e.g. for their own credits, stay in the same file.
 
 `metadata_lang` sets the language of series, season and episode titles (file
 names and MKV metadata), independently of the downloaded tracks. When empty, the
@@ -378,6 +390,7 @@ separate main languages, use `--main-audio-lang`/`--main-subs-lang` instead.
 | `--auto-fonts` | auto-discover local ASS subtitle fonts, download & cache missing fonts (Crunchyroll font CDN + Google Fonts) into `~/.config/crdl-rs/fonts`, and fall back to metric-compatible local fonts |
 | `--track-name-lang LANG` | language of the track names in the MKV: `english` (default), `german` or `native` |
 | `--filename-chars MODE` | replaced characters in file names: `native` (default) or `windows` |
+| `--different-cuts MODE` | dubs with a different cut: own file with its own picture (`separate`, default) or `skip` |
 | `--metadata-lang LANG` | language of series, season and episode titles, e.g. `en-US` or `de-DE` |
 | `--workers N` | parallel segment workers within a track, 1–12 (default 10) |
 | `--parallel-tracks N` | video/audio tracks downloaded at the same time, 1–8 (default 3) |

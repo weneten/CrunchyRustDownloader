@@ -51,6 +51,9 @@ pub struct EpisodeMetadata {
     pub episode_number: EpisodeNumber,
     /// Original air date (RFC 3339 or `YYYY-MM-DD`); written as the date tag.
     pub air_date: String,
+    /// Languages of a differently cut version saved as its own file; empty for
+    /// the episode itself.
+    pub cut: String,
 }
 
 #[derive(Debug, Clone)]
@@ -434,6 +437,7 @@ pub fn build_ffmpeg_args_with_extras(
     global("series_id", &meta.series_id);
     global("season_id", &meta.season_id);
     global("episode_id", &meta.episode_id);
+    global("cut", &meta.cut);
 
     // Fonts/attachments (e.g. for ASS subtitles).
     for (i, attachment) in req.attachments.iter().enumerate() {
@@ -1174,6 +1178,7 @@ mod tests {
                 season_number: 2,
                 episode_number: 5.into(),
                 air_date: "2024-01-07T00:00:00Z".into(),
+                cut: String::new(),
             },
             attachments: vec![PathBuf::from("/tmp/font.ttf")],
             track_name_lang: TrackNameLang::English,

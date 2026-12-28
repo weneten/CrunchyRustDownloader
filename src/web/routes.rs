@@ -38,11 +38,11 @@ use crate::{
         EpisodeSpec, OutputMeta, SeasonSpec,
     },
     web::state::{
-        clean_etp_rt, display_dir, normalize_metadata_locale, parse_filename_chars,
-        parse_optional_episode_number, parse_track_name_lang, parse_video_codec,
-        resolve_template_preset, sanitize_upload_filename, validate_output_template, ConfigView,
-        EnqueueOptions, JobStatus, LogEntry, ResolvedJobOptions, SseEvent, WebJob, WebJobView,
-        WebState, MAX_PARALLEL_EPISODES,
+        clean_etp_rt, display_dir, normalize_metadata_locale, parse_different_cuts,
+        parse_filename_chars, parse_optional_episode_number, parse_track_name_lang,
+        parse_video_codec, resolve_template_preset, sanitize_upload_filename,
+        validate_output_template, ConfigView, EnqueueOptions, JobStatus, LogEntry,
+        ResolvedJobOptions, SseEvent, WebJob, WebJobView, WebState, MAX_PARALLEL_EPISODES,
     },
     widevine::{self, ClientIdentification},
 };
@@ -1443,6 +1443,7 @@ struct ConfigUpdateRequest {
     output_template: Option<String>,
     clean_season_titles: Option<bool>,
     filename_chars: Option<String>,
+    different_cuts: Option<String>,
     video_quality: Option<String>,
     video_codec: Option<String>,
     audio_quality: Option<String>,
@@ -1544,6 +1545,9 @@ async fn api_config_put(
     }
     if let Some(v) = req.filename_chars {
         candidate.filename_chars = parse_filename_chars(&v)?;
+    }
+    if let Some(v) = req.different_cuts {
+        candidate.different_cuts = parse_different_cuts(&v)?;
     }
     if let Some(v) = req.video_quality {
         let trimmed = v.trim();
@@ -2086,6 +2090,9 @@ struct ArchiveEntryView {
     subtitles: Vec<String>,
     cc: Vec<String>,
     missing_fonts: Vec<String>,
+    /// Audio languages whose version is cut differently.
+    other_cuts: Vec<String>,
+    is_other_cut: bool,
     exists: bool,
 }
 
@@ -2113,6 +2120,8 @@ async fn api_archive_list(State(state): State<Arc<WebState>>) -> ApiResult<Archi
                 subtitles: entry.subtitles,
                 cc: entry.cc,
                 missing_fonts: entry.missing_fonts,
+                other_cuts: entry.other_cuts,
+                is_other_cut: entry.is_other_cut,
                 exists,
             }
         })
@@ -2196,7 +2205,12 @@ async fn api_archive_delete(
         file_deleted,
         archive_removed: true,
         path: Some(resolved.display().to_string()),
-        removed_ids: removed_entry.ids,
+        // The episode itself is still there.
+        removed_ids: if removed_entry.is_other_cut {
+            Vec::new()
+        } else {
+            removed_entry.ids
+        },
     }))
 }
 

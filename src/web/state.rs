@@ -24,7 +24,7 @@ use crate::{
     mux,
     util::{
         clean_season_title, contains_all, expand_tilde, parse_languages, render_output_template,
-        EpisodeNumber, FilenameChars, OutputMeta, TrackNameLang,
+        DifferentCuts, EpisodeNumber, FilenameChars, OutputMeta, TrackNameLang,
     },
     widevine::{self, Device},
 };
@@ -138,6 +138,7 @@ pub struct ConfigView {
     pub output_template: String,
     pub clean_season_titles: bool,
     pub filename_chars: String,
+    pub different_cuts: String,
     pub output_dir: String,
     /// `output_dir` as an absolute path, for display.
     pub resolved_output_dir: String,
@@ -214,6 +215,7 @@ impl ConfigView {
             output_template: config.output_template.clone(),
             clean_season_titles: config.clean_season_titles,
             filename_chars: config.filename_chars.as_str().to_string(),
+            different_cuts: config.different_cuts.as_str().to_string(),
             output_dir: config.output_dir.clone(),
             resolved_output_dir: display_dir(&config.output_dir_path()),
             default_output_dir: display_dir(Path::new(".")),
@@ -489,6 +491,7 @@ impl ResolvedJobOptions {
             output_template: self.output_template.clone(),
             clean_season_titles: self.clean_season_titles,
             filename_chars: self.filename_chars,
+            different_cuts: config.different_cuts,
             output_dir: self.output_dir.clone(),
             download_delay: config.download_delay()?,
             cooldown: config.cooldown()?,
@@ -1439,6 +1442,15 @@ pub fn parse_track_name_lang(raw: &str) -> Result<TrackNameLang> {
     TrackNameLang::from_str(trimmed, true).map_err(|_| {
         CrdlError::InvalidInput(format!(
             "Invalid track_name_lang '{trimmed}' (allowed: english, german, native)"
+        ))
+    })
+}
+
+pub fn parse_different_cuts(raw: &str) -> Result<DifferentCuts> {
+    let trimmed = raw.trim();
+    DifferentCuts::from_str(trimmed, true).map_err(|_| {
+        CrdlError::InvalidInput(format!(
+            "Invalid different_cuts '{trimmed}' (allowed: separate, skip)"
         ))
     })
 }

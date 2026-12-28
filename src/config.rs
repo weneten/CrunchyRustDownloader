@@ -11,7 +11,8 @@ use uuid::Uuid;
 use crate::{
     error::{CrdlError, Result},
     util::{
-        expand_tilde, is_all_token, parse_duration, parse_languages, FilenameChars, TrackNameLang,
+        expand_tilde, is_all_token, parse_duration, parse_languages, DifferentCuts, FilenameChars,
+        TrackNameLang,
     },
 };
 
@@ -136,6 +137,10 @@ pub struct Config {
     /// forbids) or `"windows"` (also safe for Windows, FAT and exFAT).
     #[serde(default)]
     pub filename_chars: FilenameChars,
+    /// Dubs of a differently cut version: `"separate"` (own file with its own
+    /// picture) or `"skip"`.
+    #[serde(default)]
+    pub different_cuts: DifferentCuts,
     #[serde(default = "default_output_dir")]
     pub output_dir: String,
 
@@ -205,6 +210,7 @@ impl Default for Config {
             output_template: default_output_template(),
             clean_season_titles: default_clean_season_titles(),
             filename_chars: FilenameChars::default(),
+            different_cuts: DifferentCuts::default(),
             output_dir: default_output_dir(),
             download_delay: default_download_delay(),
             cooldown: default_cooldown(),
