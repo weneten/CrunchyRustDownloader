@@ -1752,6 +1752,8 @@ impl DownloadEngine {
             (None, None)
         };
 
+        self.trim_subtitles(label, &video_path, &sub_inputs).await;
+
         let mut attachments = self.opts.attachments.clone();
         let mut missing_fonts: Vec<String> = Vec::new();
         if self.opts.auto_fonts {
@@ -1957,6 +1959,38 @@ impl DownloadEngine {
             cc: sub_locales(true),
             missing_fonts,
         })
+    }
+
+    /// Cuts subtitle lines at the end of the video (see [`crate::subtrim`]).
+    async fn trim_subtitles(&self, label: &str, video: &Path, subs: &[SubtitleInput]) {
+        if subs.is_empty() {
+            return;
+        }
+        let Some(limit) = mux::media_duration_ms(&self.opts.ffmpeg, video).await else {
+            self.verbose(format!(
+                "{label}: video length unknown, subtitle ends not checked"
+            ));
+            return;
+        };
+        for sub in subs {
+            let Ok(bytes) = tokio::fs::read(&sub.path).await else {
+                continue;
+            };
+            let Some((new, lines)) = crate::subtrim::trim_subtitle(&bytes, &sub.format, limit)
+            else {
+                continue;
+            };
+            match tokio::fs::write(&sub.path, new).await {
+                Ok(()) => self.log(format!(
+                    "{label}: {lines} subtitle line(s) in {} ran past the end of the video and were cut",
+                    sub.locale
+                )),
+                Err(e) => self.log(format!(
+                    "Warning: {label}: could not correct subtitle {}: {e}",
+                    sub.path.display()
+                )),
+            }
+        }
     }
 
     async fn fetch_subtitles(

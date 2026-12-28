@@ -125,6 +125,33 @@ pub async fn ffmpeg_version(ffmpeg: &Path) -> Result<String> {
     Ok(text.lines().next().unwrap_or("ffmpeg").to_string())
 }
 
+/// Length of a media file in milliseconds as reported by FFmpeg, or `None` if
+/// it cannot be determined.
+pub async fn media_duration_ms(ffmpeg: &Path, media: &Path) -> Option<u64> {
+    // Without an output file FFmpeg exits with an error, but prints the input's
+    // properties first.
+    let output = Command::new(ffmpeg)
+        .args(["-nostdin", "-hide_banner", "-i"])
+        .arg(media)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .ok()?;
+    parse_ffmpeg_duration(&String::from_utf8_lossy(&output.stderr))
+}
+
+fn parse_ffmpeg_duration(log: &str) -> Option<u64> {
+    let value = log
+        .lines()
+        .find_map(|l| l.trim_start().strip_prefix("Duration: "))?;
+    let mut seconds = 0f64;
+    for part in value.split(',').next()?.trim().split(':') {
+        seconds = seconds * 60.0 + part.parse::<f64>().ok()?;
+    }
+    (seconds > 0.0).then(|| (seconds * 1000.0).round() as u64)
+}
+
 pub fn subtitle_codec_for(format: &str) -> &'static str {
     let f = format.trim().to_ascii_lowercase();
     if f == "vtt" || f == "webvtt" {
@@ -241,6 +268,11 @@ pub fn build_ffmpeg_args_with_extras(
     push(&mut args, "-hide_banner");
     push(&mut args, "-loglevel");
     push(&mut args, "error");
+    // Keep the timestamps stored in the tracks. Otherwise FFmpeg shifts every
+    // input by the start time it detects, and for Crunchyroll's audio it detects
+    // 8.8 s instead of 0: the edit list is in 1/10,000,000 s but read as samples.
+    // The audio then played that much too early.
+    push(&mut args, "-copyts");
     push(&mut args, "-i");
     push(&mut args, req.video.as_os_str());
     for audio in &req.audios {
@@ -1159,7 +1191,8 @@ mod tests {
                 .position(|w| w.join(" ") == needle)
                 .unwrap_or_else(|| panic!("missing: {needle}"))
         };
-        assert_eq!(pos("-map 0:v:0"), 17);
+        assert!(pos("-copyts") < pos("-i"));
+        assert_eq!(pos("-map 0:v:0"), 18);
         assert!(joined.contains("-map 1:a:0 -map 2:a:0"));
         assert!(joined.contains("-map 3:s:0 -map 4:s:0 -map 5:s:0"));
         assert!(joined.contains("-c:v copy -c:a copy"));
@@ -1501,6 +1534,72 @@ mod tests {
         assert!(found.contains(&ttc_path));
         assert!(found.contains(&fallback_path));
         assert_eq!(missing, vec!["CrdlNonExistentFont999"]);
+    }
+
+    #[test]
+    fn parses_ffmpeg_duration() {
+        let log = "Input #0, mov,mp4, from 'video.mp4':\n  Metadata:\n    encoder : x\n  \
+                   Duration: 00:23:40.02, start: 0.000000, bitrate: 6163 kb/s\n";
+        assert_eq!(parse_ffmpeg_duration(log), Some(1_420_020));
+        assert_eq!(parse_ffmpeg_duration("  Duration: N/A, start: 0"), None);
+        assert_eq!(parse_ffmpeg_duration("no such file"), None);
+    }
+
+    /// FFmpeg must not move a track by its (possibly misread) start time:
+    /// audio stored at 3 s stays at 3 s relative to the picture.
+    #[tokio::test]
+    async fn keeps_audio_and_video_timestamps() {
+        let (Some(ffmpeg), Some(ffprobe)) = (find_in_path("ffmpeg"), find_in_path("ffprobe"))
+        else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("video.mp4");
+        let audio = dir.path().join("audio.m4a");
+        for (source, offset, path) in [
+            ("color=c=black:s=160x90:d=6", "0", &video),
+            ("sine=d=2", "3", &audio),
+        ] {
+            let status = Command::new(&ffmpeg)
+                .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"])
+                .args([source, "-output_ts_offset", offset])
+                .arg(path)
+                .status()
+                .await
+                .unwrap();
+            assert!(status.success());
+        }
+        assert_eq!(media_duration_ms(&ffmpeg, &video).await, Some(6000));
+
+        let output = dir.path().join("out.mkv");
+        let mut req = sample_request();
+        req.video = video;
+        req.audios.truncate(1);
+        req.audios[0].path = audio;
+        req.subtitles.clear();
+        req.attachments.clear();
+        req.output = output.clone();
+        req.ffmpeg = ffmpeg;
+        mux_episode(&req).await.unwrap();
+
+        let first_pts = |stream: &'static str| {
+            let (ffprobe, output) = (ffprobe.clone(), output.clone());
+            async move {
+                let out = Command::new(ffprobe)
+                    .args(["-v", "error", "-select_streams", stream])
+                    .args(["-show_entries", "packet=pts_time", "-of", "csv=p=0"])
+                    .arg(output)
+                    .output()
+                    .await
+                    .unwrap();
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .filter_map(|l| l.trim_end_matches(',').parse::<f64>().ok())
+                    .fold(f64::INFINITY, f64::min)
+            }
+        };
+        let gap = first_pts("a:0").await - first_pts("v:0").await;
+        assert!((gap - 3.0).abs() < 0.1, "audio starts {gap} s after video");
     }
 
     #[tokio::test]

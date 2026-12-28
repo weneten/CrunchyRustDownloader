@@ -12,6 +12,7 @@ pub mod fonts;
 pub mod fonttypos;
 pub mod manifest;
 pub mod mux;
+pub mod subtrim;
 pub mod util;
 pub mod web;
 pub mod widevine;
