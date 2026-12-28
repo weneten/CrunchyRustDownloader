@@ -26,7 +26,7 @@ use crate::{
     },
     archive::{is_non_empty_file, Archive, ArchiveEntry},
     config::Config,
-    cuts::{self, Comparison},
+    cuts,
     decrypt::decrypt_file_with_fallback,
     error::{CrdlError, Result},
     fonts,
@@ -1655,7 +1655,13 @@ impl DownloadEngine {
         }
         self.download_tracks(&jobs, work_dir, state, label).await?;
 
-        let mut groups = self.group_by_cut(label, &audio_inputs).await.into_iter();
+        if audio_inputs.len() > 1 {
+            self.emit_stage(label, "Comparing the audio tracks".to_string());
+        }
+        let files: Vec<PathBuf> = audio_inputs.iter().map(|a| a.path.clone()).collect();
+        let mut groups = cuts::group_files(&self.opts.ffmpeg, &files)
+            .await
+            .into_iter();
         let main_group = groups.next().unwrap_or_default();
         let locales = |group: &[usize]| -> Vec<String> {
             group.iter().map(|&i| sessions[i].locale.clone()).collect()
@@ -1844,48 +1850,6 @@ impl DownloadEngine {
             return Err(error);
         }
         Ok(())
-    }
-
-    /// Groups the audio tracks by the version whose picture they fit. The first
-    /// group belongs to the main audio language.
-    async fn group_by_cut(&self, label: &str, audios: &[AudioInput]) -> Vec<Vec<usize>> {
-        let mut groups = vec![vec![0]];
-        if audios.len() < 2 {
-            return groups;
-        }
-        let mut lengths = Vec::with_capacity(audios.len());
-        for audio in audios {
-            lengths.push(mux::media_duration_ms(&self.opts.ffmpeg, &audio.path).await);
-        }
-        let same_length = |a: usize, b: usize| match (lengths[a], lengths[b]) {
-            (Some(a), Some(b)) => a.abs_diff(b) <= cuts::SAME_LENGTH_MS,
-            _ => true,
-        };
-        for i in 1..audios.len() {
-            if same_length(0, i) {
-                groups[0].push(i);
-                continue;
-            }
-            // Some dubs are only longer at the end, e.g. for their own credits.
-            self.emit_stage(
-                label,
-                format!("Comparing the sound of {}", audios[i].locale),
-            );
-            let comparison =
-                cuts::compare_files(&self.opts.ffmpeg, &audios[0].path, &audios[i].path).await;
-            self.verbose(format!(
-                "{label}: {} is {:?} ms long, {} {:?} ms: {comparison:?}",
-                audios[i].locale, lengths[i], audios[0].locale, lengths[0]
-            ));
-            if comparison == Some(Comparison::InStep) {
-                groups[0].push(i);
-            } else if let Some(group) = groups[1..].iter_mut().find(|g| same_length(g[0], i)) {
-                group.push(i);
-            } else {
-                groups.push(vec![i]);
-            }
-        }
-        groups
     }
 
     /// Adds subtitles, chapters and fonts and writes the MKV.

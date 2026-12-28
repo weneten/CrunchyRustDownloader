@@ -4,13 +4,22 @@
 //! same, so one picture fits every audio track. Where a version was cut
 //! differently, its sound runs early or late from that point on.
 
-use std::{path::Path, process::Stdio};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+};
 
-use tokio::process::Command;
+use futures::{stream, StreamExt};
+use tokio::{io::AsyncReadExt, process::Command};
+
+use crate::mux;
 
 /// Dubs of the same cut differ by less than this: encoders round their length,
 /// and some end with the last picture, others with the last audio block.
-pub const SAME_LENGTH_MS: u64 = 1000;
+const SAME_LENGTH_MS: u64 = 1000;
+
+/// Tracks decoded at the same time.
+const PARALLEL: usize = 4;
 
 const SAMPLE_RATE: usize = 8000;
 /// Samples per loudness value (20 ms).
@@ -26,7 +35,7 @@ const ALIKE: f32 = 0.5;
 const CLEARLY_BETTER: f32 = 0.2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Comparison {
+enum Comparison {
     /// The sound runs in step, e.g. only the credits at the end are longer.
     InStep,
     /// Parts of the sound are found at another time.
@@ -35,44 +44,99 @@ pub enum Comparison {
     Unknown,
 }
 
-/// Compares the sound of two dubs. `None` if FFmpeg could not decode them.
-pub async fn compare_files(ffmpeg: &Path, main: &Path, other: &Path) -> Option<Comparison> {
-    let (main, other) = tokio::join!(loudness(ffmpeg, main), loudness(ffmpeg, other));
-    let (main, other) = (main?, other?);
-    tokio::task::spawn_blocking(move || compare(&main, &other))
+/// An audio track of the episode, as far as it could be read.
+struct Dub {
+    length_ms: Option<u64>,
+    loudness: Option<Vec<f32>>,
+}
+
+/// Groups audio files by the version whose picture they fit. The first group
+/// contains the first file.
+pub async fn group_files(ffmpeg: &Path, files: &[PathBuf]) -> Vec<Vec<usize>> {
+    if files.len() < 2 {
+        return vec![(0..files.len()).collect()];
+    }
+    let reads: Vec<_> = files
+        .iter()
+        .map(|file| async move {
+            Dub {
+                length_ms: mux::media_duration_ms(ffmpeg, file).await,
+                loudness: loudness(ffmpeg, file).await,
+            }
+        })
+        .collect();
+    let dubs: Vec<Dub> = stream::iter(reads).buffered(PARALLEL).collect().await;
+    let all = vec![(0..files.len()).collect()];
+    tokio::task::spawn_blocking(move || group(&dubs))
         .await
-        .ok()
+        .unwrap_or(all)
+}
+
+fn group(dubs: &[Dub]) -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (i, dub) in dubs.iter().enumerate() {
+        match groups.iter_mut().find(|g| same_cut(&dubs[g[0]], dub)) {
+            Some(group) => group.push(i),
+            None => groups.push(vec![i]),
+        }
+    }
+    groups
+}
+
+fn same_cut(a: &Dub, b: &Dub) -> bool {
+    let comparison = match (&a.loudness, &b.loudness) {
+        (Some(a), Some(b)) => compare(a, b),
+        _ => Comparison::Unknown,
+    };
+    match comparison {
+        Comparison::InStep => true,
+        Comparison::Shifted => false,
+        Comparison::Unknown => match (a.length_ms, b.length_ms) {
+            (Some(a), Some(b)) => a.abs_diff(b) <= SAME_LENGTH_MS,
+            _ => true,
+        },
+    }
 }
 
 /// Loudness (log scale) of the first audio track, one value per 20 ms.
 async fn loudness(ffmpeg: &Path, media: &Path) -> Option<Vec<f32>> {
-    let output = Command::new(ffmpeg)
+    let mut child = Command::new(ffmpeg)
         .args(["-nostdin", "-v", "error", "-i"])
         .arg(media)
         .args(["-map", "0:a:0", "-ac", "1", "-ar"])
         .arg(SAMPLE_RATE.to_string())
         .args(["-f", "s16le", "-"])
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
         .kill_on_drop(true)
-        .output()
-        .await
+        .spawn()
         .ok()?;
-    if output.stdout.is_empty() {
-        return None;
+    let mut pcm = child.stdout.take()?;
+    let mut out = Vec::new();
+    // Whole frames, so that a track never has to fit into memory.
+    let mut buffer = vec![0u8; 2 * FRAME * 200];
+    let mut filled = 0;
+    loop {
+        let read = pcm.read(&mut buffer[filled..]).await.ok()?;
+        filled += read;
+        if read > 0 && filled < buffer.len() {
+            continue;
+        }
+        out.extend(buffer[..filled].chunks_exact(2 * FRAME).map(|frame| {
+            let sum: u32 = frame
+                .chunks_exact(2)
+                .map(|s| u32::from(i16::from_le_bytes([s[0], s[1]]).unsigned_abs()))
+                .sum();
+            (sum as f32 / FRAME as f32).ln_1p()
+        }));
+        filled = 0;
+        if read == 0 {
+            break;
+        }
     }
-    Some(
-        output
-            .stdout
-            .chunks_exact(2 * FRAME)
-            .map(|frame| {
-                let sum: u32 = frame
-                    .chunks_exact(2)
-                    .map(|s| u32::from(i16::from_le_bytes([s[0], s[1]]).unsigned_abs()))
-                    .sum();
-                (sum as f32 / FRAME as f32).ln_1p()
-            })
-            .collect(),
-    )
+    let status = child.wait().await.ok()?;
+    (status.success() && !out.is_empty()).then_some(out)
 }
 
 fn compare(main: &[f32], other: &[f32]) -> Comparison {
@@ -207,6 +271,91 @@ mod tests {
         other.extend(sound(12, 3));
         assert_eq!(compare(&main, &other), Comparison::InStep);
         assert_eq!(compare(&other, &main), Comparison::InStep);
+    }
+
+    #[test]
+    fn other_voices_or_repeating_music_are_no_shift() {
+        for seed in 10..14 {
+            let main = sound(600, seed);
+            let mut other = main.clone();
+            for (level, voice) in other.iter_mut().zip(sound(600, seed + 100)) {
+                *level += 1.5 * voice;
+            }
+            assert_ne!(compare(&main, &other), Comparison::Shifted);
+        }
+        let music: Vec<f32> = sound(10, 1).into_iter().cycle().take(30000).collect();
+        let (main, other) = (dub(&music, 2), dub(&music, 3));
+        assert_ne!(compare(&main, &other), Comparison::Shifted);
+    }
+
+    #[test]
+    fn dubs_are_grouped_by_cut_even_with_the_same_length() {
+        let track = |loudness: Vec<f32>| Dub {
+            length_ms: Some(loudness.len() as u64 * 20),
+            loudness: Some(loudness),
+        };
+        let main = sound(600, 1);
+        // A scene is missing, but the credits are longer by the same time.
+        let mut moved = main.clone();
+        moved.drain(200 * FRAMES_PER_SEC..211 * FRAMES_PER_SEC);
+        moved.extend(sound(11, 7));
+        assert_eq!(moved.len(), main.len());
+        let mut shorter = main.clone();
+        shorter.drain(100 * FRAMES_PER_SEC..130 * FRAMES_PER_SEC);
+        let silent = Dub {
+            length_ms: Some(600_000),
+            loudness: None,
+        };
+        let dubs = [
+            track(main.clone()),
+            track(dub(&moved, 2)),
+            track(dub(&main, 3)),
+            track(dub(&shorter, 4)),
+            track(dub(&moved, 5)),
+            silent,
+        ];
+        assert_eq!(group(&dubs), [vec![0, 2, 5], vec![1, 4], vec![3]]);
+    }
+
+    #[tokio::test]
+    async fn groups_real_files() {
+        let Some(ffmpeg) = crate::util::find_in_path("ffmpeg") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, levels: &[f32]| {
+            let mut pcm: Vec<u8> = Vec::new();
+            for level in levels {
+                let peak = level.exp_m1().min(30000.0) as i16;
+                for n in 0..FRAME {
+                    let sample = if n % 8 < 4 { peak } else { -peak };
+                    pcm.extend(sample.to_le_bytes());
+                }
+            }
+            let mut wav = b"RIFF".to_vec();
+            wav.extend((36 + pcm.len() as u32).to_le_bytes());
+            wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+            wav.extend((SAMPLE_RATE as u32).to_le_bytes());
+            wav.extend((2 * SAMPLE_RATE as u32).to_le_bytes());
+            wav.extend(b"\x02\0\x10\0data");
+            wav.extend((pcm.len() as u32).to_le_bytes());
+            wav.extend(pcm);
+            let path = dir.path().join(name);
+            std::fs::write(&path, wav).unwrap();
+            path
+        };
+        let main = sound(300, 1);
+        let mut moved = main.clone();
+        moved.drain(60 * FRAMES_PER_SEC..68 * FRAMES_PER_SEC);
+        moved.extend(sound(8, 7));
+        let files = [
+            write("main.wav", &main),
+            write("moved.wav", &moved),
+            write("same.wav", &main),
+            dir.path().join("missing.wav"),
+        ];
+        let groups = group_files(&ffmpeg, &files).await;
+        assert_eq!(groups, [vec![0, 2, 3], vec![1]]);
     }
 
     #[test]

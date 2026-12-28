@@ -246,13 +246,14 @@ episode range suffixes such as `(Korean Version)`, `(English Dub)` or
 `different_cuts` is about dubs whose version of the episode is cut differently. Every
 dub has its own video on Crunchyroll, and crdl puts all audio tracks over the picture
 of the main audio language. That only fits if the versions are cut the same, so crdl
-compares their length and, if it differs, their sound:
+compares their sound after the download (a few seconds per episode):
 
 - `separate` (default): a dub that runs out of step is saved next to the episode with
   its own picture, subtitles and chapters, e.g. `Title.mkv` and `Title [ko-KR].mkv`.
 - `skip`: the dub is left out, with a warning in the log.
 
 Dubs that are only longer at the end, e.g. for their own credits, stay in the same file.
+Shifts of less than a second, or ones that last only a minute or two, can go unnoticed.
 
 `metadata_lang` sets the language of series, season and episode titles (file
 names and MKV metadata), independently of the downloaded tracks. When empty, the
